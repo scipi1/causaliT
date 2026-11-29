@@ -282,6 +282,8 @@ class PeriodicDAGMetrics(Callback):
                 self._log_shd(pl_module, att_full, self._true_full,
                               "full", is_cross=False)
                 self._log_order_metrics(pl_module, att_full)
+                self._log_sink_metrics(pl_module, att_full)
+                self._log_order_errors(pl_module)
             elif "full" not in self._warned_skip:
                 self._warned_skip.add("full")
                 logger.warning(
@@ -289,6 +291,63 @@ class PeriodicDAGMetrics(Callback):
                     f"{att_full.shape} vs true {self._true_full.shape}; "
                     f"skipping dag/shd_full."
                 )
+
+    # -- sink discovery (mirror of the source metrics) --------------------
+    def _log_sink_metrics(self, pl_module: LightningModule,
+                          att_full: "np.ndarray"):
+        """``dag/sink_recall`` (recall@K, K = #true sinks) and
+        ``dag/sink_auroc``.  True sinks = nodes with no outgoing GT edge; a
+        node looks like a sink when its OUTGOING-edge mass is low."""
+        import numpy as np
+        gt = np.asarray(self._true_full) > 0.5
+        is_sink = gt.sum(axis=0) == 0                 # nobody has j as parent
+        if is_sink.any() and not is_sink.all():
+            out_mass = att_full.sum(axis=0)
+            k = int(is_sink.sum())
+            pred_sink = np.argsort(out_mass, kind="mergesort")[:k]
+            pl_module.log("dag/sink_recall",
+                          float(is_sink[pred_sink].mean()),
+                          on_step=False, on_epoch=True)
+            pl_module.log("dag/sink_auroc",
+                          M.auroc(-out_mass, is_sink.astype(float)),
+                          on_step=False, on_epoch=True)
+
+    # -- per-node ordering error -----------------------------------------
+    def _log_order_errors(self, pl_module: LightningModule):
+        """SIGNED per-node ancestor-count error of the noiseless hard order.
+
+        ``dag/order_err_{node} = #inferred ancestors - #true ancestors``
+        (>0 = placed too late, <0 = too early), ancestors via transitive
+        closure, from the order module's ``deterministic_order_mask``.
+        Plus ``dag/order_err_mean_abs`` and ``dag/order_err_signed_mean``.
+        """
+        try:
+            oa_get = getattr(pl_module.model, "order_attention", None)
+            oa = oa_get() if callable(oa_get) else None
+            if oa is None:
+                return
+            import numpy as np
+            M_hard = oa.deterministic_order_mask().detach().cpu().numpy()
+            n = M_hard.shape[0]
+            if self._true_full.shape != (n, n):
+                return
+            anc_t = M._closure(self._true_full > 0.5).sum(1)
+            anc_i = M._closure((M_hard.T > 0.5)).sum(1)   # M[i,j]: i before j
+            err = anc_i - anc_t
+            L_S = getattr(pl_module, "S_seq_len", 0) or 0
+            names = ([f"S{k + 1}" for k in range(int(L_S))]
+                     + [f"X{k + 1}" for k in range(n - int(L_S))])
+            pl_module.log_dict(
+                {f"dag/order_err_{names[i]}": float(err[i]) for i in range(n)},
+                on_step=False, on_epoch=True)
+            pl_module.log("dag/order_err_mean_abs", float(np.abs(err).mean()),
+                          on_step=False, on_epoch=True)
+            pl_module.log("dag/order_err_signed_mean", float(err.mean()),
+                          on_step=False, on_epoch=True)
+        except Exception as e:   # pragma: no cover - diagnostics only
+            if "order_err" not in self._warned_skip:
+                self._warned_skip.add("order_err")
+                logger.warning(f"PeriodicDAGMetrics: order-error metrics failed: {e}")
 
     # -- causal-order agreement ------------------------------------------
     def _log_order_metrics(self, pl_module: LightningModule,

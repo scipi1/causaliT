@@ -619,6 +619,21 @@ training:
   # Optional multi-scale RBF: positive multipliers applied to the fixed/adaptive
   # base bandwidth (e.g. [0.5, 1.0, 2.0]).  null preserves single-bandwidth HSIC.
   hsic_bandwidth_multipliers: null
+  # --- Running median-heuristic bandwidth (all defaults = legacy per-batch) --
+  # hsic_bandwidth_source: residuals the median is taken from.
+  #   "structural"     -> structural-pathway residuals (legacy).
+  #   "reconstruction" -> reconstruction residuals x - x_hat (order-stable,
+  #                       lower bound on the structural residual scale; pair
+  #                       with hsic_bandwidth_multipliers e.g. [1, 2, 4, 8]).
+  # hsic_bandwidth_momentum: EMA momentum in [0, 1) over train batches
+  #   (e.g. 0.99); null = per-batch median.  The running value is stored on
+  #   the forecaster (get_hsic_bandwidths) and used by every HSIC call site.
+  # hsic_bandwidth_min / _max: absolute clamp on the residual sigma
+  #   (protects against collapse when overfitting / huge early residuals).
+  hsic_bandwidth_source: "structural"
+  hsic_bandwidth_momentum: null
+  hsic_bandwidth_min: null
+  hsic_bandwidth_max: null
   hsic_mode: "biased"
   nhsic_epsilon: 0.01
 

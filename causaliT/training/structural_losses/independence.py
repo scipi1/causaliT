@@ -110,6 +110,7 @@ class AntiAdjacencyConfig:
     selector_grad: str = "raw"
     detach_order_mask: bool = False
     transform: str = "log_ratio"
+    aggregation: str = "pair_mean"
 
     @property
     def on(self) -> bool:
@@ -136,6 +137,7 @@ class AntiAdjacencyConfig:
             selector_grad=str(tr.get("anticausal_selector_grad", "raw")),
             detach_order_mask=bool(tr.get("detach_order_mask", False)),
             transform=str(tr.get("anti_adjacency_transform", "log_ratio")),
+            aggregation=str(tr.get("anti_adjacency_aggregation", "pair_mean")),
         )
         cfg.validate(str(tr.get("hsic_mode", "biased")))
         return cfg
@@ -145,6 +147,7 @@ class AntiAdjacencyConfig:
         if self.lam < 0.0:
             raise ValueError(f"anti_adjacency_lambda must be >= 0, got {self.lam}.")
         choices = {
+            "anti_adjacency_aggregation": (self.aggregation, ("pair_mean", "row_max_rest")),
             "anti_adjacency_mode": (self.mode, ("causal_only", "legacy_anticausal")),
             "anti_adjacency_terms": (self.terms, ("both", "causal")),
             "anti_adjacency_support": (self.support, ("order", "graph")),
@@ -159,18 +162,42 @@ class AntiAdjacencyConfig:
                 raise ValueError(f"{key} must be one of {allowed}, got {value!r}.")
         if self.ratio_cap is not None and self.ratio_cap <= 0:
             raise ValueError("anti_adjacency_ratio_cap must be > 0 or null.")
+        if self.aggregation == "row_max_rest" and (
+                self.test != "pairwise" or self.nd != "hard" or
+                self.terms != "causal" or self.mode != "causal_only" or
+                self.support != "order" or not self.detach_order_mask):
+            raise ValueError("row_max_rest requires pairwise, nd=hard, terms=causal, "
+                             "mode=causal_only, support=order and detach_order_mask=true.")
         if self.test == "joint" and (self.nd != "hard" or self.terms != "causal"
                                      or self.mode != "causal_only" or hsic_mode != "biased"):
             raise ValueError("anti_adjacency_test=joint requires anti_adjacency_nd=hard, "
                              "terms=causal, mode=causal_only and hsic_mode=biased.")
-        if self.null == "per_pair" and hsic_mode != "biased":
-            raise ValueError("anti_adjacency_null=per_pair requires hsic_mode: biased.")
+        # null=per_pair with a non-biased hsic_mode is allowed: the closed-form
+        # null is skipped in anti_adjacency_loss (nu = 1, raw nHSIC).
 
 
 
 # =============================================================================
 # dHSIC residual objective (NOTIME)
 # =============================================================================
+
+def row_max_rest_mean(values: torch.Tensor, support: torch.Tensor) -> torch.Tensor:
+    """Average nonempty rows of half max plus half mean of the other entries.
+
+    Inputs use residual-by-source layout. Support is discrete and detached.
+    Singletons contribute their only value; empty rows contribute nothing.
+    Tied maxima share the max gradient symmetrically via torch.amax.
+    """
+    valid = support.detach().bool()
+    count = valid.sum(dim=1)
+    live = count > 0
+    total = values.masked_fill(~valid, 0.0).sum(dim=1)
+    maximum = values.masked_fill(~valid, -torch.inf).amax(dim=1)
+    maximum = torch.where(live, maximum, torch.zeros_like(maximum))
+    rest = (total - maximum) / (count - 1).clamp_min(1)
+    rows = torch.where(count > 1, 0.5 * (maximum + rest), total)
+    return rows.sum() / live.sum().clamp_min(1)
+
 
 def dhsic_residual_loss(residuals: torch.Tensor, sigma: Any = None) -> torch.Tensor:
     """
@@ -282,7 +309,11 @@ def anti_adjacency_loss(
             r_a = r_a.detach()
         H_a = torch.nan_to_num(hsic_cross_per_pair(target, r_a, **kw)[1])
 
-    if cfg.null == "per_pair":
+    if cfg.null == "per_pair" and kernel.mode != "biased":
+        # The closed-form permutation null exists for biased HSIC only.
+        # Normalized HSIC is already scale-free: skip the null (nu = 1).
+        nu, nu_c, nu_a = 1.0, None, None
+    elif cfg.null == "per_pair":
         nkw = kernel.null_kwargs()
         nu_c = hsic_permutation_null_matrix(target, r_c, **nkw).clamp_min(1e-12)
         nu_a = (nu_c if r_a is r_c else
@@ -323,12 +354,18 @@ def anti_adjacency_loss(
     wc_sum = w_c[triu].sum().clamp_min(1e-12)
     wa_sum = w_a[triu].sum().clamp_min(1e-12)
     c_loss = (w_c[triu] * c_term[triu]).sum() / wc_sum
+    if cfg.aggregation == "row_max_rest":
+        support = (M.detach().T > 0.5) & (w_c > 0) & off.bool()
+        c_loss = row_max_rest_mean(c_term, support)
     a_loss = (w_a[triu] * a_term[triu]).sum() / wa_sum
     loss = c_loss + a_loss
 
     paths: Dict[str, torch.Tensor] = {}
     if surgery and torch.is_grad_enabled():
         def c_path(Mw, Hc):
+            if cfg.aggregation == "row_max_rest":
+                terms = _transform(pair_ratios(Mw, Hc, H_a.detach())[0], eps, tf)
+                return row_max_rest_mean(terms, support)
             r = pair_ratios(Mw, Hc, H_a.detach())[0][triu]
             return (w_c[triu] * _transform(r, eps, tf)).sum() / wc_sum
 

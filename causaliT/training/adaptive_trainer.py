@@ -96,6 +96,15 @@ stage), so existing configs run unchanged.  Example joint block::
 Every phase applies its own ``lambda_*`` / ``kappa`` keys on top of the
 training-level values, so no phase inherits the weights of the previous one.
 
+Structural gradient order per phase: the ``joint`` and ``structure`` blocks
+accept ``structural_grad`` (``hsic`` = first order, ``hsic_unrolled`` = DARTS
+second order), overriding ``training.structural_grad``.  ``joint`` must stay
+``hsic``.  All configured modes are validated on the first phase entry::
+
+    training:   {structural_grad: hsic}
+    joint:      {structural_grad: hsic}
+    structure:  {structural_grad: hsic_unrolled}   # alternate stage
+
 
 Requirements
 ------------
@@ -153,7 +162,10 @@ Example ``config['adaptive_training']`` block::
       # tau interpolates GEOMETRICALLY order_tau -> order_tau_final, the
       # Gumbel noise LINEARLY -> order_noise_final, both over [start, end].
       order_tau_final: null            # anneal target (null = constant tau)
-      order_tau_anneal_start: null     # (null -> warmup end / 0)
+      order_tau_anneal_start: null     # (null -> warmup end / 0;
+                                       #  "on_structure" -> first structural
+                                       #  phase entry, latched at runtime)
+      order_tau_sharp_fraction: 0.8    # on_structure: end = start + f*(budget-start)
       order_tau_anneal_end: null       # (null -> 0.8 * total_epoch_budget)
       order_noise_final: null          # optional noise target, same window
 
@@ -420,6 +432,13 @@ class PhaseController(Callback):
         # its epoch budget (the schedule must complete).
         self.warmup_cfg: Dict[str, Any] = _to_plain_container(ad.get("warmup", {})) or {}
         self.warmup_max_epochs: int = int(self.warmup_cfg.get("max_epochs", 100))
+        # Optional plateau exit (default off: budget only, so a periodic BKD
+        # curriculum still runs to completion).  Suppressed before min_epochs.
+        self.warmup_min_epochs: int = int(self.warmup_cfg.get("min_epochs", 0))
+        self.warmup_plateau_patience: int = int(
+            self.warmup_cfg.get("plateau_patience", 0))
+        self.warmup_plateau_min_delta: float = float(
+            self.warmup_cfg.get("plateau_min_delta", 1e-4))
         if (ad.get("schedule", None) is None and self.start_phase == "warmup"
                 and not bool(self.warmup_cfg.get("enabled", False))):
             raise ValueError(
@@ -447,6 +466,11 @@ class PhaseController(Callback):
         self.joint_recon_patience: int = int(self.joint_cfg.get("recon_patience", 0))
         self.joint_recon_min_delta: float = float(
             self.joint_cfg.get("recon_min_delta", 1e-4))
+        # Forced exit once the annealed order tau drops below this value
+        # (None = off): keeps G_S / DARTS from starting on a near-hard order.
+        _tg = self.joint_cfg.get("tau_guard", None)
+        self.joint_tau_guard: Optional[float] = None if _tg is None else float(_tg)
+        self._order_tau_current: Optional[float] = None
 
         # Reconstruct-phase triggers
         self.recon_max_epochs: int = int(self.recon_cfg.get("max_epochs", 100))
@@ -600,13 +624,39 @@ class PhaseController(Callback):
             None if _tau_final is None else float(_tau_final)
         )
         _tau_start = ad.get("order_tau_anneal_start", None)
+        # "on_structure": the anneal starts at the FIRST structural phase
+        # entry (adaptive, latched at runtime); tau is held at its initial
+        # value before.  The end is then start + order_tau_sharp_fraction *
+        # (total_epoch_budget - start), unless order_tau_anneal_end is set.
+        self.order_tau_on_structure: bool = (_tau_start == "on_structure")
+        self.order_tau_sharp_fraction: float = float(
+            ad.get("order_tau_sharp_fraction", 0.8))
+        self._order_tau_budget: Optional[int] = (
+            None if _total_budget is None else int(_total_budget))
+        self._order_tau_latched: bool = False
+        if self.order_tau_on_structure:
+            if _total_budget is None and ad.get("order_tau_anneal_end") is None:
+                raise ValueError(
+                    "order_tau_anneal_start='on_structure' requires "
+                    "total_epoch_budget or order_tau_anneal_end.")
+            if not (0.0 < self.order_tau_sharp_fraction <= 1.0):
+                raise ValueError(
+                    "order_tau_sharp_fraction must be in (0, 1], got "
+                    f"{self.order_tau_sharp_fraction}.")
+            # Placeholder start far ahead: tau stays at its initial value
+            # until the latch in _apply_phase.
+            _tau_start = 10 ** 9
         if _tau_start is None:
             # Warmup end; ``warmup.enabled`` alone (legacy) also anchors it.
             _warm = self.warmup_enabled or bool(self.warmup_cfg.get("enabled", False))
             _tau_start = self.warmup_max_epochs if _warm else 0
         self.order_tau_anneal_start: int = int(_tau_start)
         _tau_end = ad.get("order_tau_anneal_end", None)
-        if _tau_end is None and _total_budget is not None:
+        if self.order_tau_on_structure:
+            self._order_tau_end_cfg = _tau_end   # None -> computed at latch
+            if _tau_end is None:
+                _tau_end = 10 ** 9 + 1           # placeholder until latch
+        elif _tau_end is None and _total_budget is not None:
             _tau_end = int(0.8 * int(_total_budget))
         self.order_tau_anneal_end: Optional[int] = (
             None if _tau_end is None else int(_tau_end)
@@ -1492,6 +1542,24 @@ class PhaseController(Callback):
         heat = 0.0 if l0 == lf else (log_tau - lf) / (l0 - lf)
         return math.exp(log_tau), k, heat
 
+    def _latch_order_tau_start(self, epoch: int) -> None:
+        """Pin the tau anneal window at the first structural phase entry
+        (``order_tau_anneal_start: on_structure``); no-op otherwise or once
+        latched.  end = start + sharp_fraction * (budget - start) unless
+        ``order_tau_anneal_end`` was given explicitly."""
+        if not self.order_tau_on_structure or self._order_tau_latched:
+            return
+        start = int(epoch)
+        end = self._order_tau_end_cfg
+        if end is None:
+            end = start + int(round(self.order_tau_sharp_fraction
+                                    * (self._order_tau_budget - start)))
+        self.order_tau_anneal_start = start
+        self.order_tau_anneal_end = max(start + 1, int(end))
+        self._order_tau_latched = True
+        logger.info("[adaptive] order tau anneal latched: epochs [%d, %d].",
+                    self.order_tau_anneal_start, self.order_tau_anneal_end)
+
     def _update_order_temperature(self, trainer: pl.Trainer,
                                   pl_module: pl.LightningModule) -> None:
         """Anneal the order Sinkhorn tau / Gumbel noise over the run (global
@@ -1542,6 +1610,8 @@ class PhaseController(Callback):
                 w = 1.0 - (frac if span is not None else 1.0)
             noise = self.order_noise_final + (
                 self._order_noise_init - self.order_noise_final) * w
+        if tau is not None:
+            self._order_tau_current = float(tau)
         if model.set_order_temperature(tau=tau, noise_scale=noise):
             if tau is not None:
                 pl_module.log("order_tau", float(tau),
@@ -1589,6 +1659,10 @@ class PhaseController(Callback):
         # 3. Model stage settings.
         self._apply_fanin_phase(pl_module, phase)
 
+        reset_dynamics = getattr(pl_module, "reset_structural_dynamics", None)
+        if callable(reset_dynamics) and not resume:
+            reset_dynamics()
+
         # Nodewise query update: the gradient landscape changes at every
         # phase switch (theta_R moved all through the recon phase), so the
         # SNR evidence never crosses a boundary unless configured otherwise.
@@ -1633,6 +1707,11 @@ class PhaseController(Callback):
         for p in shared_params:
             p.requires_grad_(True)
 
+        # Structural gradient order (first order 'hsic' / DARTS
+        # 'hsic_unrolled'): set BEFORE the joint loader so its guard sees the
+        # effective mode of this phase.
+        self._apply_structural_grad_cfg(pl_module, phase)
+
         # Joint side loader (structure split for the HSIC residual); cleared
         # in every other phase so fold B / the in-batch residual is used.
         self._apply_joint_loader(pl_module, phase)
@@ -1646,6 +1725,7 @@ class PhaseController(Callback):
         # phase; warmup and final inherit the reconstruct block).
         phase_cfg = self._phase_cfg(phase)
         if train_struct and not resume:
+            self._latch_order_tau_start(trainer.current_epoch)
             self._struct_entry_count += 1
             if phase == "structure":
                 self._struct_phase_count += 1
@@ -1768,6 +1848,47 @@ class PhaseController(Callback):
                     seed=self.null_est_seed,
                     mask_consistent=self.null_est_mask_consistent,
                 )
+
+    # Phases whose block may carry ``structural_grad`` (the only phases that
+    # train the structure; ``alternate`` uses the ``structure`` block).
+    _STRUCT_GRAD_PHASES = ("joint", "structure")
+
+    def _apply_structural_grad_cfg(self, pl_module: pl.LightningModule,
+                                   phase: str) -> None:
+        """Apply the per-phase ``structural_grad`` (``hsic`` = first order,
+        ``hsic_unrolled`` = DARTS second order).
+
+        Blocks without the key fall back to ``training.structural_grad``
+        (snapshotted on first call), so legacy configs are unchanged.  Pure
+        reconstruction phases leave the mode untouched.  On the first call
+        every configured mode is validated, so an invalid combination fails
+        at startup instead of at the phase switch.
+        """
+        setter = getattr(pl_module, "set_structural_grad", None)
+        if not callable(setter):
+            return
+        if getattr(self, "_struct_grad_default", None) is None:
+            self._struct_grad_default = str(
+                getattr(pl_module, "structural_grad", "hsic"))
+            check = getattr(pl_module, "_validate_structural_grad", None)
+            for ph in self._STRUCT_GRAD_PHASES:
+                mode = self._phase_cfg(ph).get("structural_grad")
+                if mode is None:
+                    continue
+                if ph == "joint" and mode == "hsic_unrolled":
+                    raise ValueError(
+                        "adaptive_training.joint.structural_grad must be "
+                        "'hsic': the joint phase is first order only.")
+                if callable(check):
+                    check(str(mode))
+        if phase not in self._STRUCT_GRAD_PHASES:
+            return
+        mode = str(self._phase_cfg(phase).get(
+            "structural_grad", self._struct_grad_default))
+        setter(mode)
+        pl_module.log("structural_grad_unrolled",
+                      float(mode == "hsic_unrolled"),
+                      on_step=False, on_epoch=True)
 
     def _apply_joint_loader(self, pl_module: pl.LightningModule, phase: str) -> None:
         """Install the structure-split side loader in ``joint``; clear it otherwise.
@@ -2058,6 +2179,7 @@ class PhaseController(Callback):
         "_order_tau_init", "_order_noise_init", "transitions", "phase_rows",
         "_stage_idx", "_stopped", "_base_lambdas", "_struct_entry_count",
         "_joint_recon_best", "_joint_recon_counter",
+        "_order_tau_latched", "order_tau_anneal_start", "order_tau_anneal_end",
     )
 
     def state_dict(self) -> Dict[str, Any]:
@@ -2268,6 +2390,10 @@ class PhaseController(Callback):
             reason = "joint_recon_plateau"
         elif phase_epochs >= self.joint_max_epochs:
             reason = "joint_budget"
+        elif (self.joint_tau_guard is not None
+              and self._order_tau_current is not None
+              and self._order_tau_current < self.joint_tau_guard):
+            reason = "joint_tau_guard"
         else:
             return
         self._advance_stage(trainer, pl_module, reason, current)
@@ -2340,8 +2466,19 @@ class PhaseController(Callback):
                     pl_module.log("open_gate_c", float(mod.last_open_gate_c),
                                   on_step=False, on_epoch=True)
                     break
+            if self.warmup_plateau_patience > 0:
+                if _improved(current, self._phase_best,
+                             self.warmup_plateau_min_delta):
+                    self._phase_best = current
+                    self._plateau_counter = 0
+                else:
+                    self._plateau_counter += 1
             if phase_epochs >= self.warmup_max_epochs:
                 self._advance_stage(trainer, pl_module, "warmup_budget", current)
+            elif (self.warmup_plateau_patience > 0
+                  and phase_epochs >= self.warmup_min_epochs
+                  and self._plateau_counter >= self.warmup_plateau_patience):
+                self._advance_stage(trainer, pl_module, "warmup_plateau", current)
             return
 
         # ---------- Joint phase: HSIC / recon plateau / budget -------------

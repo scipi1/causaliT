@@ -48,11 +48,13 @@ def prepare(root, options):
         if any(char in directory.name for char in "/\\") or directory in seen:
             continue  # duplicates arise when a value equals the baseline
         seen.add(directory)
-        resolved = OmegaConf.create(OmegaConf.to_container(config, resolve=True))
+        # Keep interpolations unresolved: dataset-derived keys (e.g. data.S_seq_len)
+        # are filled at train time and must propagate to model.kwargs.
+        swept = OmegaConf.create(OmegaConf.to_container(config, resolve=False))
         for (category, param), value in params.items():
-            OmegaConf.update(resolved, f"{category}.{param}", value)
+            OmegaConf.update(swept, f"{category}.{param}", value)
         (root / directory).mkdir(parents=True)
-        OmegaConf.save(resolved, root / directory / "config.yaml")
+        OmegaConf.save(swept, root / directory / "config.yaml")
         tasks.append({"id": f"combination_{len(tasks)}", "directory": directory.as_posix()})
     return tasks
 

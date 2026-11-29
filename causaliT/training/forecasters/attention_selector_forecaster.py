@@ -149,6 +149,9 @@ from causaliT.utils.hsic_utils import (
     _median_bandwidth,
 )
 from causaliT.metrics import per_node_mse, r2, row_entropy_stats
+from causaliT.utils.hsic_bandwidth_logging import (
+    log_residual_bandwidths, report_residual_bandwidth,
+)
 from causaliT.training.structural_losses import (
     AntiAdjacencyConfig,
     KernelOpts,
@@ -684,6 +687,15 @@ class AttentionSelectorForecaster(pl.LightningModule):
         )
         self._hsic_bw_frozen_sigmas = None   # (sig_src, sig_res) once latched
         self._hsic_bw_saved = None           # (sigma, adaptive) before freezing
+        # Running (EMA) median-heuristic bandwidth, optionally computed from
+        # the RECONSTRUCTION residuals and clamped to [min, max].  Inactive
+        # with default config (legacy per-batch median).  See
+        # forecaster_utils/running_bandwidth.py.
+        from causaliT.training.forecaster_utils.running_bandwidth import (
+            RunningBandwidth,
+        )
+        self.hsic_running_bw = RunningBandwidth.from_config(config["training"])
+        self._hsic_bw_legacy = None          # (sigma, adaptive) before running bw
         # BKD dropped-key exclusion: mask HSIC pairs whose source key was
         # dropped by batch-consistent key dropout this batch.  A dropped
         # parent cannot be regressed out of the residual, so the pair term
@@ -1558,33 +1570,11 @@ class AttentionSelectorForecaster(pl.LightningModule):
         # (all passes on fold B when ``hsic_cross_fit`` is on).  The default
         # ``hsic`` keeps the first-order frozen-theta_R gradient.
         # ----------------------------------------------------------------
+        # May be switched per adaptive phase via set_structural_grad().
         self.structural_grad = str(
             config["training"].get("structural_grad", "hsic")
         )
-        if self.structural_grad not in ("hsic", "hsic_unrolled"):
-            raise ValueError(
-                f"training.structural_grad must be 'hsic' or "
-                f"'hsic_unrolled', got {self.structural_grad!r}"
-            )
-        if self.structural_grad == "hsic_unrolled":
-            if not self.use_gradient_routing:
-                raise ValueError(
-                    "training.structural_grad='hsic_unrolled' requires "
-                    "use_gradient_routing=True (a dedicated structural "
-                    "optimizer step)."
-                )
-            if self.gradient_surgery:
-                raise ValueError(
-                    "training.structural_grad='hsic_unrolled' is mutually "
-                    "exclusive with gradient_surgery (PCGrad operates on the "
-                    "first-order per-term decomposition)."
-                )
-            if self.hsic_constraint_enabled:
-                raise ValueError(
-                    "training.structural_grad='hsic_unrolled' is not supported "
-                    "with hsic_constraint (the dual-ascent scaling of the HSIC "
-                    "term has no unrolled counterpart yet)."
-                )
+        self._validate_structural_grad(self.structural_grad)
         self._commit: Optional[CentroidCommitController] = None
         if self.centroid_commit_enabled:
             if self._nodewise is not None:
@@ -2130,6 +2120,7 @@ class AttentionSelectorForecaster(pl.LightningModule):
                 batch_size=x_target.shape[0], prog_bar=False, sync_dist=True,
             )
 
+    @log_residual_bandwidths
     def _step(self, batch, stage: str = "train"):
         # Unpack Ã¢â‚¬â€ support (S, X) and (S, X, Y)
         S = batch[0]
@@ -2147,7 +2138,8 @@ class AttentionSelectorForecaster(pl.LightningModule):
         # Forward Ã¢â‚¬â€ returns (pred_x, attention_weights, aux_dict)
         if getattr(self, 'separate_structure_forward', False):
             from causaliT.training.forecaster_utils.order_path_training import forward_policy
-            with forward_policy(self.model, structural=False):
+            with forward_policy(self.model, structural=False,
+                                gate_sampling=self._policy_gate_sampling(False)):
                 pred_x, attention_weights, aux = self.forward(S, X)
         else:
             pred_x, attention_weights, aux = self.forward(S, X)
@@ -2175,7 +2167,8 @@ class AttentionSelectorForecaster(pl.LightningModule):
             previous_orientation = oa.orientation
             try:
                 self.model.set_order_orientation('anticausal')
-                with forward_policy(self.model, structural=False):
+                with forward_policy(self.model, structural=False,
+                                    gate_sampling=self._policy_gate_sampling(False)):
                     pred_a = self.forward(S, X)[0]
             finally:
                 self.model.set_order_orientation(previous_orientation)
@@ -2242,7 +2235,8 @@ class AttentionSelectorForecaster(pl.LightningModule):
                 from causaliT.training.forecaster_utils.order_path_training import forward_policy
                 sampling = self.config.get('adaptive_training', {}).get(
                     'structure', {}).get('order_sampling', 'soft')
-                with forward_policy(self.model, structural=True, order_sampling=sampling):
+                with forward_policy(self.model, structural=True, order_sampling=sampling,
+                                    gate_sampling=self._policy_gate_sampling(True)):
                     pred_h = self.forward(S_h, X_h)[0]
             else:
                 pred_h = self.forward(S_h, X_h)[0]
@@ -2269,6 +2263,14 @@ class AttentionSelectorForecaster(pl.LightningModule):
                 # Concatenate all potential parent values:
                 # [S_1,...,S_{L_S}, X_1,...,X_{L_X}]
                 combined_source = torch.cat([s_values, x_values], dim=1)  # (B, L_S+L_X)
+
+        # --- Running bandwidth (EMA over batches, train only) ----------------
+        if stage == "train" and self.hsic_running_bw.active:
+            if self.hsic_running_bw.source == "reconstruction":
+                bw_residuals = x_target.squeeze() - pred_x.squeeze()
+            else:
+                bw_residuals = residuals
+            self.update_running_hsic_bandwidth(combined_source, bw_residuals)
 
         # --- Per-phase bandwidth freeze (lazy latch on the first train batch) --
         if stage == "train" and self.hsic_freeze_bandwidth:
@@ -3806,6 +3808,7 @@ class AttentionSelectorForecaster(pl.LightningModule):
                      else self.hsic_sigma)
         return dhsic_residual_loss(residuals, sigma=sigma)
 
+    @log_residual_bandwidths
     def freeze_hsic_bandwidth(self, combined_source, residuals) -> None:
         """Latch per-variable median-heuristic bandwidths for this phase.
 
@@ -3816,10 +3819,17 @@ class AttentionSelectorForecaster(pl.LightningModule):
         """
         from causaliT.utils.hsic_utils import _median_bandwidth
         with torch.no_grad():
-            sig_src = torch.stack([_median_bandwidth(combined_source[:, i].detach())
-                                   for i in range(combined_source.shape[1])])
-            sig_res = torch.stack([_median_bandwidth(residuals[:, j].detach())
-                                   for j in range(residuals.shape[1])])
+            if self.hsic_running_bw.active and self.hsic_running_bw.initialized:
+                # Latch the running (multi-batch, clamped) value instead.
+                sig_src, sig_res = (s.clone() for s in self.hsic_running_bw.get())
+                for j in range(sig_res.shape[0]):
+                    report_residual_bandwidth(sig_res[j], j, "frozen")
+            else:
+                sig_src = torch.stack([_median_bandwidth(combined_source[:, i].detach())
+                                       for i in range(combined_source.shape[1])])
+                sig_res = torch.stack([report_residual_bandwidth(
+                    _median_bandwidth(residuals[:, j].detach()), j, "frozen")
+                                       for j in range(residuals.shape[1])])
         if self._hsic_bw_saved is None:
             self._hsic_bw_saved = (self.hsic_sigma, self.hsic_adaptive_bandwidth)
         self.hsic_sigma = (sig_src, sig_res)
@@ -3834,6 +3844,38 @@ class AttentionSelectorForecaster(pl.LightningModule):
             "median sigma_res=%.4g.", float(sig_src.median()),
             float(sig_res.median()),
         )
+
+    def update_running_hsic_bandwidth(self, combined_source, residuals) -> None:
+        """Fold one batch into the running bandwidth and apply it.
+
+        The clamped running sigmas become ``hsic_sigma`` (adaptive off) so
+        every HSIC call site uses them.  A phase freeze takes precedence:
+        the EMA keeps updating but ``hsic_sigma`` is left untouched.
+        """
+        rb = self.hsic_running_bw
+        raw_res, sig_src, sig_res = rb.update(combined_source, residuals)
+        for j in range(raw_res.shape[0]):
+            report_residual_bandwidth(raw_res[j], j, "batch_raw")
+            report_residual_bandwidth(sig_res[j], j, "running")
+        self.log("struct/hsic_sigma_res_running_med", float(sig_res.median()),
+                 on_step=False, on_epoch=True)
+        self.log("struct/hsic_sigma_src_running_med", float(sig_src.median()),
+                 on_step=False, on_epoch=True)
+        self.log("struct/hsic_sigma_clamp_frac", rb.last_clamp_frac,
+                 on_step=False, on_epoch=True)
+        if self._hsic_bw_frozen_sigmas is not None:
+            return
+        if self._hsic_bw_legacy is None:
+            self._hsic_bw_legacy = (self.hsic_sigma, self.hsic_adaptive_bandwidth)
+        self.hsic_sigma = (sig_src, sig_res)
+        self.hsic_adaptive_bandwidth = False
+
+    def get_hsic_bandwidths(self):
+        """``(sig_src, sig_res)`` from the running tracker, or None if unavailable."""
+        rb = self.hsic_running_bw
+        if rb.active and rb.initialized:
+            return rb.get()
+        return None
 
     def restore_hsic_bandwidth(self) -> None:
         """Undo the per-phase bandwidth freeze (phase exit)."""
@@ -4598,6 +4640,7 @@ class AttentionSelectorForecaster(pl.LightningModule):
             self.log('selector/transition_m', oa.selector_transition_m, on_epoch=True)
             self.log('selector/direction_mean', oa.directional_gate().mean(), on_epoch=True)
         self.fanin_schedule.on_epoch_start(self.model)
+        self._begin_hsic_aggregation_epoch()
         for name, value in self.fanin_schedule.metrics(self.model).items():
             self.log(name, value, on_step=False, on_epoch=True)
 
@@ -4848,6 +4891,59 @@ class AttentionSelectorForecaster(pl.LightningModule):
 
         opt.step()
 
+    def _validate_structural_grad(self, mode: str) -> None:
+        """Check that structural gradient ``mode`` is valid for this model.
+
+        Shared by __init__ and set_structural_grad so a per-phase switch is
+        held to the same requirements as the startup value.  The
+        separate-forward check runs only once anti_adjacency is parsed.
+        """
+        if mode not in ("hsic", "hsic_unrolled"):
+            raise ValueError(
+                f"structural_grad must be 'hsic' or 'hsic_unrolled', "
+                f"got {mode!r}")
+        if mode != "hsic_unrolled":
+            return
+        if not self.use_gradient_routing:
+            raise ValueError(
+                "structural_grad='hsic_unrolled' requires "
+                "use_gradient_routing=True (a dedicated structural "
+                "optimizer step).")
+        if self.gradient_surgery:
+            raise ValueError(
+                "structural_grad='hsic_unrolled' is mutually exclusive with "
+                "gradient_surgery (PCGrad operates on the first-order "
+                "per-term decomposition).")
+        if self.hsic_constraint_enabled:
+            raise ValueError(
+                "structural_grad='hsic_unrolled' is not supported with "
+                "hsic_constraint (the dual-ascent scaling of the HSIC term "
+                "has no unrolled counterpart yet).")
+        aa = getattr(self, "anti_adjacency", None)
+        if (getattr(self, "separate_structure_forward", False) and aa is not None
+                and (aa.terms != "causal" or aa.mode != "causal_only")):
+            # The unrolled path split covers the causal term only.
+            raise ValueError(
+                "hsic_unrolled with separate forwards requires "
+                "anti_adjacency_terms=causal and mode=causal_only.")
+
+    def set_structural_grad(self, mode: str) -> None:
+        """Switch the structural gradient between first order (``hsic``)
+        and DARTS second order (``hsic_unrolled``) at runtime.
+
+        Called by the adaptive trainer on phase entry, before the joint
+        side loader is (un)installed; set_joint_structure_loader keeps
+        joint first order only.
+        """
+        mode = str(mode)
+        self._validate_structural_grad(mode)
+        if mode != self.structural_grad:
+            logger.info("structural_grad switched: %s -> %s",
+                        self.structural_grad, mode)
+            # Fresh 'every' cadence for the unrolled passes.
+            self._unrolled_step_count = 0
+        self.structural_grad = mode
+
     def set_joint_structure_loader(self, loader) -> None:
         """Install (or clear with None) the structure-split side loader of the
         adaptive ``joint`` phase.  While set, the HSIC residual of every train
@@ -4968,6 +5064,7 @@ class AttentionSelectorForecaster(pl.LightningModule):
         u = torch.rand((), generator=gen).item()
         return "anticausal" if u < self._ros_p else "causal"
 
+    @log_residual_bandwidths
     def training_step(self, batch, batch_idx):
         if not getattr(self, "_ros_enabled", False):
             return self._training_step_body(batch, batch_idx)
@@ -4981,6 +5078,44 @@ class AttentionSelectorForecaster(pl.LightningModule):
         finally:
             self.model.set_order_orientation("causal")
 
+    def reset_structural_dynamics(self):
+        """Start a new diagnostic history at a training phase boundary."""
+        self._structural_dynamics = None
+        self._structural_dynamics_pending = None
+
+    def _structural_dynamics_before(self):
+        """Observe only the structural backward, before recon grads are restored."""
+        from causaliT.training.forecaster_utils.structural_dynamics import StructuralDynamics
+        opts = self.config.get("training", {}).get("structural_dynamics", {})
+        if opts is False or (isinstance(opts, dict) and not opts.get("enabled", True)):
+            return None, []
+        opts = opts if isinstance(opts, dict) else {}
+        shared = {id(p) for p in self._shared_selector_params}
+        ids = {id(p) for p in self._structural_params if p.requires_grad} - shared
+        params = [(name, p) for name, p in self.named_parameters() if id(p) in ids]
+        if not any(p.grad is not None for _, p in params):
+            return None, []
+        tracker = getattr(self, "_structural_dynamics", None)
+        if tracker is None:
+            tracker = StructuralDynamics(
+                beta=float(opts.get("beta", 0.95)),
+                warmup=int(opts.get("warmup", 5)),
+                eps=float(opts.get("eps", 1e-8)), lags=opts.get("lags", [1, 10, 100]))
+            pending = getattr(self, "_structural_dynamics_pending", None)
+            if pending is not None:
+                tracker.load_state_dict(pending)
+                self._structural_dynamics_pending = None
+            self._structural_dynamics = tracker
+        self._log_structural_dynamics(tracker.gradients(params))
+        tracker.before_update(params)
+        return tracker, params
+
+    def _log_structural_dynamics(self, metrics):
+        """Running statistics are step diagnostics, not epoch averages."""
+        for key, value in metrics.items():
+            self.log(f"struct/dynamics/{key}", value.detach(),
+                     on_step=True, on_epoch=False)
+
     def _training_step_body(self, batch, batch_idx):
         # One-off: place every X query at the key centroid before the first step.
         self._maybe_init_query_centroid(batch)
@@ -4988,8 +5123,10 @@ class AttentionSelectorForecaster(pl.LightningModule):
         # Order-factorized selector: the structure is global, so its noise is
         # drawn ONCE per gradient step and reused by every forward of the
         # step (including the cross-fitting pass).  No-op for other types.
+        # aggregate_minibatches: the noise is drawn once per EPOCH instead.
         resample = getattr(self.model, "resample", None)
-        if callable(resample):
+        agg = getattr(self, "_hsic_agg", None)
+        if callable(resample) and not (agg is not None and agg.active):
             resample()
         self._update_bkd_guide(batch_idx)
 
@@ -5060,6 +5197,8 @@ class AttentionSelectorForecaster(pl.LightningModule):
             else:
                 self._structural_backward(loss_structural)
 
+            dynamics, dynamics_params = self._structural_dynamics_before()
+
             # Restore recon grads on reconstruction params
             # Reconstruction params WITHOUT a recon gradient must not keep a
             # structural one (relevant when both groups train, i.e. the
@@ -5108,6 +5247,8 @@ class AttentionSelectorForecaster(pl.LightningModule):
                 if self._gate_enabled:
                     self._run_bilevel_gate()
 
+            if dynamics is not None:
+                self._log_structural_dynamics(dynamics.after_update(dynamics_params))
             return total_loss
         else:
             total_loss, _, _ = self._step(batch, stage="train")
@@ -5147,7 +5288,81 @@ class AttentionSelectorForecaster(pl.LightningModule):
         if self._nodewise is not None:
             self._nodewise.reset_stats()
 
+    # ------------------------------------------------------------------
+    # aggregate_minibatches: per-epoch order, bandwidths and global HSIC
+    # ------------------------------------------------------------------
+    def _cross_fit_fold_loader(self):
+        """Fold-B loader (joint-phase structure split takes precedence)."""
+        joint_loader = getattr(self, "_joint_struct_loader", None)
+        if joint_loader is not None:
+            return joint_loader
+        if self._xfit_loader is None:
+            dm = getattr(self.trainer, "datamodule", None) if self._trainer else None
+            get = getattr(dm, "hsic_cross_fit_dataloaders", None) if dm else None
+            loaders = get() if callable(get) else None
+            if loaders is None:
+                raise RuntimeError("aggregate_minibatches requires cross-fit folds.")
+            self._xfit_loader = loaders[1]
+        return self._xfit_loader
+
+    @log_residual_bandwidths
+    def _begin_hsic_aggregation_epoch(self) -> None:
+        """Draw the epoch noise / hard order, run ONE detached structural pass
+        over fold B and freeze the global HSIC statistics.  Skipped when the
+        structural parameters are frozen (no structural gradient)."""
+        agg = getattr(self, "_hsic_agg", None)
+        if agg is None:
+            return
+        agg.clear()
+        oa = self.model.order_attention()
+        if oa is None:
+            raise RuntimeError("aggregate_minibatches requires OrderFactorizedSelfAttention.")
+        oa.set_epoch_order(None)
+        _sp = getattr(self, "_structural_params", None)
+        if _sp and not any(p.requires_grad for p in _sp):
+            return
+        self.model.resample()
+        P = oa.sample_epoch_order()
+        oa.set_epoch_order(P)
+        from causaliT.training.forecaster_utils.order_path_training import forward_policy
+        sampling = self.config.get("adaptive_training", {}).get(
+            "structure", {}).get("order_sampling", "soft")
+        targets, residuals = [], []
+        was_training = self.model.training
+        self.model.train()
+        with torch.no_grad(), forward_policy(
+                self.model, structural=True, order_sampling=sampling,
+                gate_sampling=self._policy_gate_sampling(True)):
+            for batch in self._cross_fit_fold_loader():
+                S, X = batch[0].to(self.device), batch[1].to(self.device)
+                t, r = self._order_residuals(S, X)
+                targets.append(t.reshape(-1, t.shape[-1]))
+                residuals.append(r.reshape(-1, r.shape[-1]))
+        self.model.train(was_training)
+        target, resid = torch.cat(targets), torch.cat(residuals)
+        if self.hsic_freeze_bandwidth and self._hsic_bw_frozen_sigmas is None:
+            self.freeze_hsic_bandwidth(target, resid)
+        if self.hsic_freeze_bandwidth:
+            sigmas = self._hsic_bw_frozen_sigmas
+        else:
+            # Running bandwidth (from per-step updates) if available.
+            sigmas = self.get_hsic_bandwidths()
+        stats = agg.begin(target, resid, oa.order_mask(P.to(target)), sigmas=sigmas)
+        self.log("struct/agg_global_loss", stats["causal_log_term"], on_epoch=True)
+        self.log("struct/agg_sigma_src_med", stats["sigma_src_med"], on_epoch=True)
+        self.log("struct/agg_sigma_res_med", stats["sigma_res_med"], on_epoch=True)
+
+    def _end_hsic_aggregation_epoch(self) -> None:
+        agg = getattr(self, "_hsic_agg", None)
+        if agg is None:
+            return
+        agg.clear()
+        oa = self.model.order_attention()
+        if oa is not None:
+            oa.set_epoch_order(None)
+
     def on_train_epoch_end(self):
+        self._end_hsic_aggregation_epoch()
         # Learnable Sinkhorn temperature of the order (order_tau_learnable).
         oa_get = getattr(self.model, "order_attention", None)
         oa = oa_get() if callable(oa_get) else None
@@ -5203,6 +5418,7 @@ class AttentionSelectorForecaster(pl.LightningModule):
             self, overrides, (), {"data_source": S, "data_intermediate": X},
         )[0]
 
+    @log_residual_bandwidths
     def _lean_hsic(self, S, X, overrides=None):
         """HSIC term of ONE grad-enabled forward, using the stashed
         structural pair mask (descendant mask, no BKD) and, when latched,
@@ -5395,11 +5611,41 @@ class AttentionSelectorForecaster(pl.LightningModule):
                     or aa.detach_order_mask or aa.detach_c
                     or tr.get('gradient_surgery', False)):
                 raise ValueError('Path surgery requires separate forwards and both C paths active.')
+        # aggregate_minibatches: full-fold RFF-HSIC with a per-epoch hard
+        # order / bandwidths and a minibatch surrogate gradient
+        # (forecaster_utils.minibatch_aggregation, utils.hsic_rff).
+        self.aggregate_minibatches = bool(tr.get('aggregate_minibatches', False))
+        self._hsic_agg = None
+        if self.aggregate_minibatches:
+            if not aa.on:
+                raise ValueError('aggregate_minibatches requires anti_adjacency_lambda > 0.')
+            if (aa.mode != 'causal_only' or aa.nd != 'hard' or aa.support != 'order'
+                    or self.order_path_surgery or tr.get('hsic_bkd_exclude_dropped', False)
+                    or tr.get('hsic_mode', 'biased') != 'biased'
+                    or not tr.get('hsic_cross_fit', False)):
+                raise ValueError(
+                    'aggregate_minibatches requires anti_adjacency_mode=causal_only, '
+                    'nd=hard, support=order, hsic_mode=biased, hsic_cross_fit=true, '
+                    'no order_path_surgery and hsic_bkd_exclude_dropped=false.')
+            if aa.test == 'joint' and not aa.detach_order_mask:
+                raise ValueError('aggregate_minibatches with test=joint requires '
+                                 'detach_order_mask=true.')
+            from causaliT.training.forecaster_utils.minibatch_aggregation import (
+                EpochHSICAggregator)
+            self._hsic_agg = EpochHSICAggregator(
+                aa, dict(tr.get('hsic_aggregation_opts', None) or {}))
         # order_tau_lr_mult: lr multiplier of the learnable Sinkhorn log tau
         # (own param group of the structural optimizer).
         self.order_tau_lr_mult = float(tr.get("order_tau_lr_mult", 1.0))
         if "lambda_l0_selector" in tr:
             raise ValueError("lambda_l0_selector was removed: use structural lambda_l0.")
+
+    def _policy_gate_sampling(self, structural: bool) -> str:
+        """Gate sampling of a separate-forward stage from the config
+        (``adaptive_training.{recon,structure}.gate_sampling``, default hard)."""
+        key = "structure" if structural else "recon"
+        ad = self.config.get("adaptive_training", {}) or {}
+        return (ad.get(key, {}) or {}).get("gate_sampling", "hard")
 
     def _order_residuals(self, S, X, overrides=None, orientation="causal"):
         """(target, residuals) of ONE forward under the given orientation.
@@ -5413,6 +5659,7 @@ class AttentionSelectorForecaster(pl.LightningModule):
         target = torch.nan_to_num(x_val).squeeze()
         return target, target - pred.squeeze()
 
+    @log_residual_bandwidths
     def _anti_adjacency_hsic(self, S, X, overrides=None, causal=None, keep=None):
         """Order log-ratio of this step (lower = better order).
 
@@ -5443,6 +5690,13 @@ class AttentionSelectorForecaster(pl.LightningModule):
         else:
             sigma, adaptive = self.hsic_sigma, self.hsic_adaptive_bandwidth
         surgery = getattr(self, "order_path_surgery", False)
+
+        agg = getattr(self, "_hsic_agg", None)
+        if agg is not None and agg.active and torch.is_grad_enabled():
+            # Aggregated mode (train): value = global objective of the epoch,
+            # gradient = minibatch surrogate (residual path) + M path.
+            self._last_anti_adjacency_stats = agg.stats()
+            return agg.step_loss(target, r_c, M)
 
         if cfg.test == "joint":
             loss, stats, paths = joint_nd_loss(target, r_c, M, cfg, sigma, adaptive,
@@ -5484,7 +5738,8 @@ class AttentionSelectorForecaster(pl.LightningModule):
                 from causaliT.training.forecaster_utils.order_path_training import forward_policy
                 sampling = self.config.get("adaptive_training", {}).get(
                     "structure", {}).get("order_sampling", "soft")
-                with forward_policy(self.model, structural=True, order_sampling=sampling):
+                with forward_policy(self.model, structural=True, order_sampling=sampling,
+                                    gate_sampling=self._policy_gate_sampling(True)):
                     return self._order_residuals(S, X, overrides, "anticausal")[1]
             return self._order_residuals(S, X, overrides, "anticausal")[1]
         finally:
@@ -5653,7 +5908,8 @@ class AttentionSelectorForecaster(pl.LightningModule):
                 'structure', {}).get('order_sampling', 'soft')
 
             def _policy():
-                return forward_policy(self.model, structural=True, order_sampling=sampling)
+                return forward_policy(self.model, structural=True, order_sampling=sampling,
+                                      gate_sampling=self._policy_gate_sampling(True))
         else:
             from contextlib import nullcontext as _policy
 
@@ -5955,6 +6211,11 @@ class AttentionSelectorForecaster(pl.LightningModule):
 
     def on_save_checkpoint(self, checkpoint: dict) -> None:
         """Persist the centroid-commit controller state (taboos, counters)."""
+        dynamics = getattr(self, "_structural_dynamics", None)
+        pending = getattr(self, "_structural_dynamics_pending", None)
+        if dynamics is not None or pending is not None:
+            checkpoint["structural_dynamics"] = (
+                dynamics.state_dict() if dynamics is not None else pending)
         if getattr(self, "_order_initialization_report", None) is not None:
             checkpoint["order_initialization"] = self._order_initialization_report
         if self._commit is not None:
@@ -5982,6 +6243,9 @@ class AttentionSelectorForecaster(pl.LightningModule):
             # The acyclic-reference EMA must survive checkpoint resume so the
             # MSE/L0 caps continue from the same reference.
             checkpoint["mse_acyclic_cap"] = {"ema": self._acyclic_reg_ema}
+        if self.hsic_running_bw.active and self.hsic_running_bw.initialized:
+            # Running HSIC bandwidth EMA continues across resume.
+            checkpoint["hsic_running_bandwidth"] = self.hsic_running_bw.state_dict()
 
         # Deterministic existence-gate offset (adaptive schedule state): the
         # value lives on the GatedSelfAttention module(s) as a plain
@@ -6004,6 +6268,8 @@ class AttentionSelectorForecaster(pl.LightningModule):
             checkpoint["order_window"] = {"value": int(oa.order_window)}
 
     def on_load_checkpoint(self, checkpoint: dict) -> None:
+        self._structural_dynamics = None
+        self._structural_dynamics_pending = checkpoint.get("structural_dynamics")
         self._set_selector_transition(checkpoint.get('epoch', 0))
         _tau = checkpoint.get("order_tau")
         _oa = self.model.order_attention() if hasattr(self.model, "order_attention") else None
@@ -6217,6 +6483,16 @@ class AttentionSelectorForecaster(pl.LightningModule):
             saved = checkpoint.get("mse_acyclic_cap", None)
             if saved is not None:
                 self._acyclic_reg_ema = saved.get("ema", None)
+
+        # Restore the running HSIC bandwidth and re-apply it so validation
+        # after resume uses the same sigmas as training.
+        saved = checkpoint.get("hsic_running_bandwidth", None)
+        if saved is not None and self.hsic_running_bw.active:
+            self.hsic_running_bw.load_state_dict(saved)
+            if self.hsic_running_bw.initialized:
+                self._hsic_bw_legacy = (self.hsic_sigma, self.hsic_adaptive_bandwidth)
+                self.hsic_sigma = self.hsic_running_bw.get()
+                self.hsic_adaptive_bandwidth = False
 
         # Restore the existence-gate offset drift (absent in checkpoints that
         # predate the feature -> modules keep their config init value, which

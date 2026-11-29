@@ -35,6 +35,8 @@ from typing import Optional, Sequence
 
 import torch
 
+from causaliT.utils.hsic_bandwidth_logging import report_residual_bandwidth
+
 
 def _median_bandwidth(x: torch.Tensor) -> torch.Tensor:
     """
@@ -225,7 +227,7 @@ def _compute_kernel_matrices(
     multipliers = _validate_bandwidth_multipliers(bandwidth_multipliers)
     if adaptive_bandwidth:
         sigma_x = _median_bandwidth(x)
-        sigma_y = _median_bandwidth(y)
+        sigma_y = report_residual_bandwidth(_median_bandwidth(y), 0, "scalar")
     elif isinstance(sigma, (list, tuple)):
         # Frozen per-side bandwidths, e.g. latched at the start of a training
         # stage: (sigma_source, sigma_residual).  Freezing restores the
@@ -462,6 +464,10 @@ def dhsic_residual_independence(
         sigmas = list(sigma)
     else:
         sigmas = [float(sigma)] * d
+    if sigma is None:
+        sigmas = [report_residual_bandwidth(
+            _notime_median_bandwidth(residuals[:, j]), j, "dhsic"
+        ) for j in range(d)]
     K_list = [gaussian_gram(residuals[:, j], sigmas[j]) for j in range(d)]
     return dhsic_from_kernels(K_list)
 
@@ -475,6 +481,7 @@ def _compute_cross_hsic_pair(
     nhsic_epsilon: float = 0.01,
     source_kernel: str = "rbf",
     bandwidth_multipliers: Optional[Sequence[float]] = None,
+    residual_index: int = 0,
 ) -> torch.Tensor:
     """
     Compute HSIC for a single (source, residual) pair with kernel selection.
@@ -495,12 +502,16 @@ def _compute_cross_hsic_pair(
     Returns:
         Scalar HSIC value
     """
+    if adaptive_bandwidth:
+        sigma_res = report_residual_bandwidth(
+            _median_bandwidth(res_j), residual_index, "pairwise"
+        )
+        sigma = (1.0 if source_kernel == "dirac" else _median_bandwidth(s_i), sigma_res)
+        adaptive_bandwidth = False
     if source_kernel == "dirac":
         # Dirac kernel for S (discrete), RBF for residuals (continuous)
         K = dirac_kernel(s_i)
-        if adaptive_bandwidth:
-            sigma_res = _median_bandwidth(res_j)
-        elif isinstance(sigma, (list, tuple)):
+        if isinstance(sigma, (list, tuple)):
             sigma_res = sigma[1]
         else:
             sigma_res = sigma
@@ -599,6 +610,7 @@ def hsic_pair_matrix(
                     nhsic_epsilon=nhsic_epsilon,
                     source_kernel=source_kernel,
                     bandwidth_multipliers=bandwidth_multipliers,
+                    residual_index=j,
                 )
             )
         rows.append(torch.stack(vals))
@@ -764,6 +776,8 @@ def _centered_kernel_traces(
         else:
             if adaptive_bandwidth:
                 s = _median_bandwidth(x)
+                if side == 1:
+                    report_residual_bandwidth(s, i, "kernel_trace")
             elif isinstance(sigma, (list, tuple)):
                 s = sigma[side]
                 if isinstance(s, (list, tuple)) or (torch.is_tensor(s) and s.dim() > 0):
@@ -778,7 +792,10 @@ def _centered_kernel_traces(
 def _variable_sigma(x, sigma, adaptive_bandwidth, side, i):
     """Bandwidth of variable ``i`` with the pairwise-path rule (detached)."""
     if adaptive_bandwidth:
-        return _median_bandwidth(x)
+        s = _median_bandwidth(x)
+        if side == 1:
+            report_residual_bandwidth(s, i, "joint")
+        return s
     s = sigma
     if isinstance(s, (list, tuple)):
         s = s[side]

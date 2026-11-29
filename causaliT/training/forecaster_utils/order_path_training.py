@@ -5,10 +5,16 @@ import torch
 
 
 @contextmanager
-def forward_policy(model, structural, order_sampling='soft'):
-    """Switch order/BKD policy temporarily, retaining this forward's caches."""
+def forward_policy(model, structural, order_sampling='soft', gate_sampling='hard'):
+    """Switch order/BKD policy temporarily, retaining this forward's caches.
+
+    ``gate_sampling`` ("hard" = straight-through Bernoulli, "soft" =
+    Hard-Concrete sample) is applied to the gate of the selected stage.
+    """
     if order_sampling not in ('soft', 'hard_st'):
         raise ValueError('Separate structure forward supports soft or hard_st.')
+    if gate_sampling not in ('hard', 'soft'):
+        raise ValueError(f'gate_sampling must be hard or soft, got {gate_sampling!r}.')
     oa = model.order_attention()
     policy = (oa.stage, oa.gate_mode, oa.struct_gate_mode, oa.order_sampling)
     modules = [m for m in model.modules() if hasattr(m, 'set_bkd_phase_active')]
@@ -21,7 +27,7 @@ def forward_policy(model, structural, order_sampling='soft'):
         sampling = ('hard' if order_sampling == 'hard_st' and not model.training
                     else order_sampling) if structural else 'none'
         oa.set_stage_policy('structure' if structural else 'recon',
-                            gate_sampling='hard',
+                            gate_sampling=gate_sampling,
                             order_sampling=sampling)
         for m, _, _ in states:
             m.set_bkd_phase_active(not structural)

@@ -473,6 +473,10 @@ class OrderFactorizedSelfAttention(BKDMixin, nn.Module):
         # (None = use noise_scale; see set_recon_noise_scale).
         self.recon_noise_scale: Optional[float] = None
         self._noise: Optional[Dict[str, torch.Tensor]] = None
+        # Epoch hard order (aggregate_minibatches): detached permutation used
+        # instead of this step's hard sample in TRAINING forwards; the relaxed
+        # P still follows the current scores (straight-through).  None = off.
+        self._epoch_P_hard: Optional[torch.Tensor] = None
 
         # Per-step state / diagnostics (populated by forward).
         self.score_tensor_for_sparsity: Optional[torch.Tensor] = None
@@ -685,6 +689,16 @@ class OrderFactorizedSelfAttention(BKDMixin, nn.Module):
         if self.directional_free:
             self._noise["edge"] = _u()
 
+    def sample_epoch_order(self) -> torch.Tensor:
+        """Hard permutation of the CURRENT noise (draw it first via resample)."""
+        with torch.no_grad():
+            noise = self._get_noise()
+            return hard_assignment(self.theta() + self.noise_scale * noise["gumbel"])
+
+    def set_epoch_order(self, P_hard: Optional[torch.Tensor]) -> None:
+        """Fix the hard order of training forwards (None restores sampling)."""
+        self._epoch_P_hard = None if P_hard is None else P_hard.detach().clone()
+
     def _get_noise(self) -> Dict[str, torch.Tensor]:
         if self._noise is None or self._noise["gumbel"].device != self.order_scores.device:
             self.resample()
@@ -893,7 +907,10 @@ class OrderFactorizedSelfAttention(BKDMixin, nn.Module):
 
         # Relaxed order (also feeds the posterior / soft closure) and the
         # hard order of THIS step (same noise).
-        P_hard = hard_assignment(perturbed)
+        if self.training and self._epoch_P_hard is not None:
+            P_hard = self._epoch_P_hard.to(perturbed)
+        else:
+            P_hard = hard_assignment(perturbed)
         logits = perturbed / self.perm_tau
         if self.order_window is not None and self.order_window < N - 1:
             # Banded (top-k) Sinkhorn: node i may only occupy positions

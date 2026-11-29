@@ -29,11 +29,26 @@ def prepare_run(spec, spec_path):
     (root / "tasks" / "logs").mkdir(parents=True)
     # Copy definitions only, never results, checkpoints or databases.
     for pattern in spec["run"]["inputs"]:
-        for source in experiment.glob(pattern):
+        matches = list(experiment.glob(pattern))
+        if not matches:
+            click.echo(f"Warning: input pattern '{pattern}' matched nothing in {experiment}", err=True)
+        for source in matches:
             destination = root / source.relative_to(experiment)
             destination.parent.mkdir(parents=True, exist_ok=True)
             if source.is_file():
                 shutil.copy2(source, destination)
+    # Files named by plugin options (config, sweep) are always frozen, independent of globs.
+    options = spec["plugin"].get("options") or {}
+    for key in ("config", "sweep"):
+        name = options.get(key)
+        if not name:
+            continue
+        source = experiment / name
+        if not source.is_file():
+            raise click.ClickException(f"plugin.options.{key} file not found: {source}")
+        destination = root / name
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(source, destination)
     shutil.copy2(spec_path, root / "run_spec.yaml")
     manifest = dict(run_id=identifier, short_id=identifier[-8:], experiment=str(experiment),
                     spec=spec, tasks=[], lanes=0, jobs={}, cancelled=False)
