@@ -8,7 +8,9 @@ Entry points (this level):
     eval_attention: DAG recovery from attention scores (eval_attention_scores)
     eval_interventions: Intervention / ATE evaluation (eval_interventions)
     eval_seed_sweep: Cross-seed aggregation of DAG + ATE metrics (paper reporting)
-    eval_struct_grad: Trainer-free structural gradient probe + gradient-GT alignment
+    gradient_gt: Trainer-free structural gradient probe, gradient-GT alignment
+        and order-dynamics diagnostics (GradientGTAnalysis entry point);
+        eval_struct_grad is a deprecated alias
     eval_funs_wraps: Dispatchers (run_all_evaluations, run_evaluations_from_config)
     eval_fun_cli: Command-line interface
 
@@ -76,13 +78,17 @@ from .eval_interventions import eval_interventions
 # Seed sweep evaluation (paper reporting)
 from .eval_seed_sweep import eval_seed_sweep
 
-# Structural gradient probe and gradient-GT alignment
-from .eval_struct_grad import (
+# Gradient-GT analysis (structural gradient probe, alignment, diagnostics)
+from .gradient_gt import (
+    GradientGTAnalysis,
     StructuralGradientProbe,
     StructGradResult,
     load_gt_adjacency,
     signed_gt_targets,
     gradient_gt_alignment,
+    aggregate_pair_terms,
+    step_effect,
+    build_gt_init_checkpoint,
 )
 
 # Manifest functions
@@ -133,12 +139,16 @@ __all__ = [
     "eval_interventions",
     # Seed sweep evaluation (paper reporting)
     "eval_seed_sweep",
-    # Structural gradient probe
+    # Gradient-GT analysis
+    "GradientGTAnalysis",
+    "step_effect",
+    "build_gt_init_checkpoint",
     "StructuralGradientProbe",
     "StructGradResult",
     "load_gt_adjacency",
     "signed_gt_targets",
     "gradient_gt_alignment",
+    "aggregate_pair_terms",
     # Manifest
     "fix_kfold_summary",
     "enrich_kfold_summary",
