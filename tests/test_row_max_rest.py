@@ -14,9 +14,8 @@ from causaliT.training.forecaster_utils.minibatch_aggregation import pairwise_ob
 
 def config():
     return AntiAdjacencyConfig.from_config({
-        "anti_adjacency_lambda": 1.0, "anti_adjacency_terms": "causal",
+        "order_loss": {"enabled": True, "transform": "linear"},
         "anti_adjacency_nd": "hard", "detach_order_mask": True,
-        "anti_adjacency_transform": "linear",
         "anti_adjacency_aggregation": "row_max_rest",
     })
 

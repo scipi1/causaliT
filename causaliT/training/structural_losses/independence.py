@@ -6,9 +6,10 @@ Objectives (``training``):
                                     ``hsic_aggregation`` (kernels and
                                     aggregations: ``utils.hsic_utils``)
     hsic_objective: dhsic_residual  NOTIME: mutual independence of residuals
-    anti_adjacency_lambda > 0       order log-ratio (:func:`anti_adjacency_loss`,
+    order_loss.enabled: true        order objective (:func:`anti_adjacency_loss`,
                                     or :func:`joint_nd_loss` with
-                                    ``anti_adjacency_test: joint``)
+                                    ``anti_adjacency_test: joint``); causal
+                                    term only unless order_loss.anticausal
 
 Shapes: target / residuals ``(B, N)``; order mask ``M[i, j] = P(i before j)``
 and selector weights ``pi`` are ``(N, N)``.
@@ -74,15 +75,58 @@ def resolve_hsic_objective(tr: dict) -> str:
     return obj
 
 
+# Removed order-loss keys -> replacement (training section).
+_REMOVED_ORDER_LOSS_KEYS = {
+    "anti_adjacency_lambda": "order_loss.enabled (+ order_loss.anticausal_lambda)",
+    "anti_adjacency_terms": "order_loss.anticausal",
+    "anti_adjacency_mode": "order_loss.anticausal (legacy anti-causal regressors)",
+    "anti_adjacency_transform": "order_loss.transform (log | linear)",
+    "anticausal_selector_grad": "nothing (removed)",
+    "anti_adjacency_detach_a_residuals": "nothing (removed)",
+    "order_anticausal_surgery": "order_loss.anticausal (automatic)",
+}
+
+
+def resolve_order_loss(tr: dict) -> Dict[str, Any]:
+    """Validated ``training.order_loss`` block (see
+    :meth:`AntiAdjacencyConfig.from_config`).  Raises on the removed keys."""
+    for old, new in _REMOVED_ORDER_LOSS_KEYS.items():
+        if old in tr:
+            raise ValueError(f"training.{old} was removed: use training.{new}.")
+    raw = dict(tr.get("order_loss", None) or {})
+    unknown = set(raw) - {"enabled", "transform", "anticausal", "anticausal_lambda"}
+    if unknown:
+        raise ValueError(f"training.order_loss: unknown keys {sorted(unknown)}.")
+    out = {"enabled": bool(raw.get("enabled", False)),
+           "transform": str(raw.get("transform", "log")),
+           "anticausal": bool(raw.get("anticausal", False)),
+           "anticausal_lambda": float(raw.get("anticausal_lambda", 1.0))}
+    if out["transform"] not in ("log", "linear"):
+        raise ValueError("training.order_loss.transform must be 'log' or 'linear', "
+                         f"got {out['transform']!r}.")
+    if out["anticausal_lambda"] <= 0.0:
+        raise ValueError("training.order_loss.anticausal_lambda must be > 0.")
+    if out["anticausal"] and not out["enabled"]:
+        raise ValueError("training.order_loss.anticausal requires order_loss.enabled.")
+    if out["anticausal"] and "transform" in raw and out["transform"] != "log":
+        import logging
+        logging.getLogger(__name__).warning(
+            "training.order_loss.transform=%r ignored: the anti-causal term "
+            "uses the log combination.", out["transform"])
+    return out
+
+
 @dataclass(frozen=True)
 class AntiAdjacencyConfig:
     """
-    Order log-ratio settings (``training.anti_adjacency_*``).
+    Order objective settings (``training.order_loss`` + ``anti_adjacency_*``).
+    Built by :meth:`from_config`; the fields below are derived, not config keys
+    (``mode`` / ``terms`` / ``transform`` / ``lam`` come from ``order_loss``).
 
     lam            weight a of the anti-causal term; 0 disables the objective
     eps            log offset (> 0)
-    mode           causal_only (A from causal residuals) | legacy_anticausal
-    terms          both | causal (A only logged)
+    mode           causal_only | legacy_anticausal (= order_loss.anticausal)
+    terms          causal | both (= order_loss.anticausal)
     support        order (all pairs) | graph (closure of the hard edge draw)
     nd             soft (relaxed M) | hard (hard order, straight-through)
     test           pairwise | joint (RESIT: one test per node)
@@ -117,26 +161,49 @@ class AntiAdjacencyConfig:
         """True when the log-ratio replaces the pairwise HSIC."""
         return self.lam > 0.0
 
+    @property
+    def anticausal(self) -> bool:
+        """True when the anti-causal term (legacy anti-causal regressors) is on."""
+        return self.terms == "both"
+
     @classmethod
     def from_config(cls, tr: dict) -> "AntiAdjacencyConfig":
-        """Parse and validate the ``training`` section."""
+        """Parse and validate the ``training`` section.
+
+        The order objective is selected by ``training.order_loss``::
+
+            order_loss:
+              enabled: false          # true replaces the plain HSIC
+              transform: log | linear # causal term (anticausal forces log)
+              anticausal: false       # add the anti-causal term
+              anticausal_lambda: 1.0  # its weight a
+
+        ``anticausal: true`` uses the legacy anti-causal regressors with the
+        log combination ``log C - a log A`` and, in the forecaster, enables
+        dual regressors, anti-causal surgery and order path surgery.  The
+        overall weight stays ``training.lambda_hsic``.  The remaining
+        ``anti_adjacency_*`` keys (eps, support, nd, test, null, ratio
+        floor / cap, detach_c_residuals, aggregation) are unchanged.
+        """
+        ol = resolve_order_loss(tr)
         cap = tr.get("anti_adjacency_ratio_cap", None)
+        anticausal = ol["anticausal"]
         cfg = cls(
-            lam=float(tr.get("anti_adjacency_lambda", 0.0)),
+            # lam > 0 switches the objective on; it is the anti-causal weight
+            # a when the anti-causal term is on (unused otherwise).
+            lam=(ol["anticausal_lambda"] if anticausal else 1.0) if ol["enabled"] else 0.0,
             eps=float(tr.get("anti_adjacency_eps", 0.1)),
-            mode=str(tr.get("anti_adjacency_mode", "causal_only")),
-            terms=str(tr.get("anti_adjacency_terms", "both")),
+            mode="legacy_anticausal" if anticausal else "causal_only",
+            terms="both" if anticausal else "causal",
             support=str(tr.get("anti_adjacency_support", "order")),
             nd=str(tr.get("anti_adjacency_nd", "soft")),
             test=str(tr.get("anti_adjacency_test", "pairwise")),
             null=str(tr.get("anti_adjacency_null", "global")),
             ratio_floor=bool(tr.get("anti_adjacency_ratio_floor", False)),
             ratio_cap=None if cap is None else float(cap),
-            detach_a=bool(tr.get("anti_adjacency_detach_a_residuals", False)),
             detach_c=bool(tr.get("anti_adjacency_detach_c_residuals", False)),
-            selector_grad=str(tr.get("anticausal_selector_grad", "raw")),
             detach_order_mask=bool(tr.get("detach_order_mask", False)),
-            transform=str(tr.get("anti_adjacency_transform", "log_ratio")),
+            transform="log_ratio" if (anticausal or ol["transform"] == "log") else "linear",
             aggregation=str(tr.get("anti_adjacency_aggregation", "pair_mean")),
         )
         cfg.validate(str(tr.get("hsic_mode", "biased")))

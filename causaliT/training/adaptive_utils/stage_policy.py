@@ -4,13 +4,13 @@ Stage policy of the order-factorized selector (single source of truth).
 Schema (``adaptive_training``)::
 
     recon:
-      gate_opt: gated | softmax | softmax_prenorm | none   # what G_R IS
-      gate_sampling: hard | soft            # ST Bernoulli | Hard-Concrete
+      gate_opt: gated | none                # G_R (mixing gate of the regressor)
+      gate_sampling: hard | soft            # ST Bernoulli | Hard-Concrete (G_R)
       order_sampling: none | hard | soft | oriented
       oriented: {p_anticausal: 0.5, noise_scale: 1.0}   # order_sampling=oriented
     structure:
       gate_opt: gated | directional_free | none  # G_S architecture
-      gate_sampling: soft | hard
+      combine: soft | hard                  # G_S x order edge sampling
       order_sampling: soft | hard | hard_st | none
 
 ``gate_opt`` decides which parameters exist and is global.  The recon
@@ -21,8 +21,9 @@ names.  Removed keys raise with the replacement.
 
 from typing import Any, Dict, Optional
 
-RECON_GATE_OPTS = ("gated", "softmax", "softmax_prenorm", "none")
+RECON_GATE_OPTS = ("gated", "none")
 STRUCT_GATE_OPTS = ("gated", "directional_free", "none")
+STRUCT_COMBINE = ("soft", "hard")
 GATE_SAMPLING = ("hard", "soft")
 RECON_ORDER_SAMPLING = ("none", "hard", "soft", "oriented")
 STRUCT_ORDER_SAMPLING = ("soft", "hard", "hard_st", "none")
@@ -36,7 +37,7 @@ RECON_DEFAULTS: Dict[str, Any] = {
 }
 STRUCT_DEFAULTS: Dict[str, Any] = {
     "gate_opt": "none",
-    "gate_sampling": "soft",
+    "combine": "hard",
     "order_sampling": "soft",
 }
 _RECON_SAMPLING_KEYS = ("gate_sampling", "order_sampling", "oriented")
@@ -46,8 +47,10 @@ _REMOVED = {
     "recon_gates": "recon.gate_sampling",
     "use_order_in_recon": "recon.order_sampling",
     "recon_order_sampling": "recon.order_sampling: oriented + recon.oriented",
-    "struct_gates": "structure.gate_sampling",
+    "struct_gates": "structure.combine",
 }
+# Removed from the structure block only (G_S is sampled inside the edge).
+_REMOVED_STRUCT = {"gate_sampling": "structure.combine (soft | hard)"}
 
 
 def _plain(x: Any) -> Dict[str, Any]:
@@ -117,11 +120,13 @@ def parse_stage_policy(ad: Optional[Dict[str, Any]]) -> Dict[str, Dict[str, Any]
         "adaptive_training.recon.oriented")
 
     # ``structure`` is also the structure phase block: read the policy keys only.
-    structure = {k: struct_in.get(k, v) for k, v in STRUCT_DEFAULTS.items()}
     where = "adaptive_training.structure"
+    for old, new in _REMOVED_STRUCT.items():
+        if old in struct_in:
+            raise ValueError(f"{where}.{old} was removed: use adaptive_training.{new}.")
+    structure = {k: struct_in.get(k, v) for k, v in STRUCT_DEFAULTS.items()}
     structure["gate_opt"] = _check(structure["gate_opt"], STRUCT_GATE_OPTS, f"{where}.gate_opt")
-    structure["gate_sampling"] = _check(structure["gate_sampling"], GATE_SAMPLING,
-                                        f"{where}.gate_sampling")
+    structure["combine"] = _check(structure["combine"], STRUCT_COMBINE, f"{where}.combine")
     structure["order_sampling"] = _check(structure["order_sampling"], STRUCT_ORDER_SAMPLING,
                                          f"{where}.order_sampling")
     # Both gate_opt 'none' is allowed: order-only ablation.
@@ -146,7 +151,9 @@ def parse_stage_policy(ad: Optional[Dict[str, Any]]) -> Dict[str, Dict[str, Any]
 
 
 def resolve_gate_opts(config: Dict[str, Any]) -> Dict[str, str]:
-    """Model kwargs ``{recon_gate_opt, struct_gate_opt}`` from a full config."""
+    """Model kwargs ``{recon_gate_opt, struct_gate_opt, struct_combine}``
+    from a full config."""
     pol = parse_stage_policy(_plain(config).get("adaptive_training"))
     return {"recon_gate_opt": pol["recon"]["gate_opt"],
-            "struct_gate_opt": pol["structure"]["gate_opt"]}
+            "struct_gate_opt": pol["structure"]["gate_opt"],
+            "struct_combine": pol["structure"]["combine"]}

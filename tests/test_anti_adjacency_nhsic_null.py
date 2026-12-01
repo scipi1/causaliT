@@ -11,9 +11,8 @@ from causaliT.training.structural_losses import (
 N, B = 4, 64
 
 _TR = {
-    "anti_adjacency_lambda": 1.0, "anti_adjacency_null": "per_pair",
-    "anti_adjacency_terms": "causal", "anti_adjacency_nd": "hard",
-    "anti_adjacency_mode": "causal_only", "anti_adjacency_transform": "linear",
+    "order_loss": {"enabled": True, "transform": "linear"},
+    "anti_adjacency_null": "per_pair", "anti_adjacency_nd": "hard",
     "anti_adjacency_aggregation": "row_max_rest", "detach_order_mask": True,
 }
 

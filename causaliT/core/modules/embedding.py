@@ -205,8 +205,8 @@ class ModularEmbedding(nn.Module):
                         embedding=emb_module, kwargs=kwargs, device=device,
                     )
                     self.per_node_value_embed_list.append(emb_map)
-                    # Also register in the standard lists so SVFA validation passes
-                    # and gradient routing picks it up via value_modules_list.
+                    # Also add to the standard lists so SVFA validation passes
+                    # (registered once, through embed_modules_list).
                     self.embed_list.append(emb_map)
                     if label_ is not None:
                         self.embed_label_list.append(label_)
@@ -237,16 +237,40 @@ class ModularEmbedding(nn.Module):
         # save the list into a ModuleList to train/save them
         self.embed_modules_list = nn.ModuleList(self.embed_list)
         
-        # SVFA: also create ModuleLists for structure and value embeddings
+        # SVFA role lists stay plain Python lists (exposed read-only via the
+        # structure_modules_list / value_modules_list properties).  The maps
+        # are registered ONCE, in embed_modules_list: a second registration
+        # would give every parameter two names, and torch.func.functional_call
+        # does not restore a module reachable through two paths (the override
+        # leaked into the value embedding after every unrolled pass).
         if comps == "svfa":
-            self.structure_modules_list = nn.ModuleList(self.structure_embed_list)
-            self.value_modules_list = nn.ModuleList(self.value_embed_list)
-            
             # Validation: ensure we have at least one of each for SVFA mode
             if len(self.structure_embed_list) == 0:
                 raise ValueError("SVFA mode requires at least one embedding with role='structure'")
             if len(self.value_embed_list) == 0:
                 raise ValueError("SVFA mode requires at least one embedding with role='value'")
+
+    # Legacy role-list names (read-only, NOT registered as submodules).
+    @property
+    def structure_modules_list(self) -> list:
+        return list(self.structure_embed_list)
+
+    @property
+    def value_modules_list(self) -> list:
+        return list(self.value_embed_list)
+
+    # Checkpoints saved before the single-registration fix also hold the
+    # duplicate keys '<prefix>structure_modules_list.*' / 'value_modules_list.*'
+    # (same tensors as embed_modules_list.*): drop them on load.
+    _LEGACY_DUPLICATE_PREFIXES = ("structure_modules_list.", "value_modules_list.")
+
+    def _load_from_state_dict(self, state_dict, prefix, local_metadata, strict,
+                              missing_keys, unexpected_keys, error_msgs):
+        for key in [k for k in state_dict if k.startswith(prefix)]:
+            if key[len(prefix):].startswith(self._LEGACY_DUPLICATE_PREFIXES):
+                del state_dict[key]
+        super()._load_from_state_dict(state_dict, prefix, local_metadata, strict,
+                                      missing_keys, unexpected_keys, error_msgs)
 
 
     def __call__(

@@ -1,130 +1,72 @@
 """
-OrderFactorizedSelfAttention: symmetric variable SELECTION x global causal ORDER.
+OrderFactorizedSelfAttention: variable SELECTION x global causal ORDER.
 Design document: ``docs/ideas/ORDER_FACTORIZED_VISION.md``.
 
-Two symmetric selectors, each owned by ONE stage and chosen by
-``adaptive_training.{recon,structure}.gate_opt``.
+Two selectors with distinct roles:
 
-* RECONSTRUCTION selector ``G_R`` (``recon_gate_opt``):
-  - ``"gated"``: Hard-Concrete existence from the query/key descriptors,
-    routed to the reconstruction parameter group.
-  - ``"softmax"``: competitive weights ``W = softmax_row(S_sym)`` over the
-    AVAILABLE parents (see "Applied weight").
-  - ``"none"``: ``G_R = 1`` off-diagonal (queries frozen).
-* STRUCTURAL selector ``G_S`` (``struct_gate_opt``: ``"gated"`` | ``"none"``):
-  free symmetric Hard-Concrete logits (``struct_gate_logits``, structural
-  group), initialised open (``struct_att_selector_init_logit``).
+* ``G_R`` (``adaptive_training.recon.gate_opt``: ``gated`` | ``none``): the
+  reconstruction MIXING gate, part of the regressor (Hard-Concrete existence
+  from the query/key descriptors, reconstruction parameter group).  It is
+  applied in EVERY forward; in structure forwards it is DETACHED.  It never
+  enters the edge and is never L0-penalized.
+* ``G_S`` (``adaptive_training.structure.gate_opt``): the EDGE existence.
+  Each architecture only provides ``pi_S = edge_prob()`` = P(edge open):
 
-* ``struct_gate_opt="directional_free"``: one zero-initialized logit per
-  unordered pair, sigmoid probabilities with G_ij + G_ji = 1. No existence
-  factor or L0 penalty. Structural ``hard_st`` automatically samples a
-  categorical edge from M * G (forward/reverse/absent), using the product
-  for the backward surrogate. Samples may contain longer cycles, but not
-  two-cycles. Reconstruction still uses G_R only. Loss pair existence
-  remains one and its order weights remain M. Hard evaluation applies
-  the continuous directional gate to the noiseless hard order.
+  - ``none``: 1 off the diagonal (edge = full DAG of the order);
+  - ``gated``: symmetric ``sigmoid(logits - l0_offset)`` (L0-penalized);
+  - ``directional_free``: ``D`` with ``D + D^T = 1`` (no L0).
 
-SHARED selector (``shared_att_selector``, gated only): ONE existence matrix
-(``struct_gate_logits``) applied in EVERY forward; the two gate_opts then
-select which stages TRAIN it (recon loss / structural loss) instead of
-which selector exists.  A stage whose selector is off applies the shared G
-detached.
+Edge = G_S x order (architecture-independent, ``struct_combine``)::
 
-HANDOFF mode (``shared_att_selector`` + ``struct_att_selector_init="recon"``,
-both selectors on): before the first structure phase only ``G_R`` exists in
-the forwards.  On entering the first structure phase ``G_S <- G_R`` is
-copied once and ``G_R`` is retired: from then on every forward applies
-``G_S``; structure forwards train it, reconstruction forwards apply it
-DETACHED.  State persists via ``struct_selector_synced``.
-
-Stage policy (``set_stage_policy(stage, gate_sampling, order_sampling)``,
-driven per phase by the adaptive trainer):
-
-* ``stage="recon"``: applies ``G_R``; the order never gets gradient.
-* ``stage="structure"``: applies ``G_S`` if on, otherwise ``G_R`` (a plain
-  weight: the structural optimizer does not own its parameters).
-* ``gate_sampling``: ``"hard"`` = exact 0/1 draw ``B ~ Bernoulli(pi)`` with
-  the straight-through gradient ``B + pi - pi.detach()`` (in structure
-  forwards: of the LEARNED ``pi``); ``"soft"`` = Hard-Concrete sample.
-* ``order_sampling``: ``"soft"`` (relaxed Sinkhorn mask ``M``), ``"hard"``
-  (the step's sampled hard order, detached), ``"hard_st"`` (structure:
-  hard forward, gradient of ``M``), ``"oriented"`` (recon: hard order at a
-  dedicated Gumbel scale with per-step orientation,
-  docs/ideas/ORIENTED_RECON_SAMPLING.md) or ``"none"`` (no order mask).
-
-The EDGE (posterior, exclusion graph, ``_last_pi``, L0) is existence x
-order with the existence coming ONLY from ``G_S`` (or the shared G):
-``E = pi_S * M``; without ``G_S``, ``E = M`` (full DAG of the order).
-``G_R`` (gate or softmax) is a RECONSTRUCTION mixing weight and never
-enters the edge; it is never L0-penalized either: the L0 penalty
-(``lambda_l0``) applies to ``G_S`` / the shared G only.
-
-* Batch-key dropout (``BKDMixin``): constant per-key keep mask; dropped keys
-  get zero weight and zero gradient.
-* ``orientation`` (``set_orientation``): ``"causal"`` applies ``Z = G * M``
-  (each node attends to its selected EARLIER nodes); ``"anticausal"`` applies
-  ``Z = G * M^T`` (selected LATER nodes), used by the anti-causal term.
-  Noise, existence and the stored posterior / exclusion graph are always the
-  CAUSAL ones, so the two passes of one step are paired.
-
-Self-attention over N homogeneous nodes.  The directed structure factorizes
-into a global causal ORDER and a symmetric EXISTENCE gate::
-
-    raw    = <q_i, k_j> / sqrt(E)               # (N, N), global descriptors
-    S_sym  = (raw + raw^T) / 2                   # existence score
-    G      = HardConcrete(S_sym)                 # one draw per unordered pair
     P      = Sinkhorn((Theta(r) + s*E) / tau)    # relaxed permutation
     M      = P T P^T                             # M_ij ~ "i before j"
-    Z      = G * M                               # Z_ij = weight of edge i -> j
+    prob   = pi_S * M                            # P(i -> j)
+
+* ``soft``: one Bernoulli per DIRECTED pair from ``prob``.  Cycles (incl.
+  2-cycles) are possible while M is soft; they vanish as tau anneals and M
+  hardens (``M_ij + M_ji = 1``).
+* ``hard``: ``B * M_hard`` with ``B ~ Bernoulli(pi_S)`` and the step's hard
+  permutation; always a DAG.
+
+The applied structural edge is straight-through: ``draw + prob -
+prob.detach()``.  Eval: ``(pi_S > thr) * M_hard`` with the noiseless order
+(always a DAG).
+
+Stage policy (``set_stage_policy(stage, gate_sampling, order_sampling)``):
+
+* ``stage="recon"``: ``A = G_R * E_R``, ``E_R`` = recon order mask
+  (``none`` | ``hard`` | ``soft`` | ``oriented``), never trained here.  BKD
+  is applied (reconstruction forwards only).
+* ``stage="structure"``: ``A = G_R.detach() * E`` with ``E`` the structural
+  edge per ``order_sampling``: ``soft`` (= prob), ``hard_st`` (sampled,
+  straight-through), ``hard`` (sampled, detached) or ``none`` (= pi_S).
+  The edge realises one key subset of the same regressor, as BKD does; no
+  BKD is applied.
+* ``gate_sampling`` (G_R): ``"hard"`` = straight-through Bernoulli,
+  ``"soft"`` = Hard-Concrete sample.
+* ``orientation`` (``set_orientation``): ``"anticausal"`` transposes the
+  applied edge (selected LATER nodes), used by the anti-causal term.  Noise,
+  existence and stored graphs are always the causal ones.
+
+Guided BKD (``bkd_order_guided``): per-pair drop probability ramped from the
+uniform rate towards ``p_selected`` / ``p_unselected`` of the structural
+edge (``combine=soft``: ``pi_S * M``; ``hard``: the step's sampled edge).
 
 Conventions
 ===========
-Mathematical matrices (``M``, ``Z``) are SOURCE -> TARGET (``Z[i, j]`` is the
-edge ``i -> j``).  The applied weight, the returned posterior and
-``score_tensor_for_sparsity`` use the codebase layout ROW = CHILD,
-COL = PARENT, i.e. the transpose.
+Mathematical matrices (``M``, edge) are SOURCE -> TARGET.  The applied
+weight, the returned posterior and ``score_tensor_for_sparsity`` use the
+codebase layout ROW = CHILD, COL = PARENT, i.e. the transpose.
 
-Applied weight
-==============
-``M_path`` is the stage's order mask (``order_sampling``), ``keep`` the BKD
-key mask.
-
-* gated / none: ``A = (G * M_path * keep)^T``.  Masking REMOVES mass.
-* softmax: ``A = G_S^T * W`` with (child <- parent)
-  ``W_ij = softmax_j(S_ij + log M_ij)`` over the available parents.  Hard
-  masks (diagonal, hard order, BKD, hard_mask) enter as -inf, the soft
-  order as the log-prior ``log M`` (zero gradient at exact zero priors).
-  Masking RENORMALIZES the survivors and preserves their
-  ratios, so the regressor input keeps its scale under any order.
-  ``hard_st``: ``W_hard + W_soft - W_soft.detach()``.  ``G_S`` (structure
-  forwards, if on) multiplies afterwards without renormalization.  Rows
-  with no available parent are zero.  ``S_sym`` is detached in structure
-  forwards (owned by reconstruction).
-* softmax_prenorm: ``W_ij = M_ij * softmax_j(S_ij)``, softmax over the
-  available parents WITHOUT the order (BKD / hard_mask still renormalize),
-  then multiplied by the order (soft, hard, or ``M_hard + M_soft -
-  M_soft.detach()``).  No renormalization over the order: row mass
-  ``sum_j M_ij p_ij <= 1`` shrinks for early nodes (a first-placed node
-  gets zero input), so the order is visible in the row scale and in the
-  gradient, while the softmax keeps competition and does not grow with N.
-
-Noise is GLOBAL: drawn once per gradient step by :meth:`resample` (called by
-the forecaster at the start of each training step) and reused by every
-forward in that step.  Eval mode is deterministic: no noise, noiseless order
-(sort of the scores), existence ``pi > thr`` for hard gates and the
-deterministic relaxed gate otherwise.
+Noise is GLOBAL: drawn once per gradient step by :meth:`resample` and reused
+by every forward in that step.  Eval mode is deterministic.
 
 Descendant exclusion
 ====================
-* Detached (default): ``score_tensor_for_sparsity`` is the step's hard DAG
-  ``(pi > thr) * M_hard`` (same Gumbel noise as the relaxed ``P``) in
-  child <- parent layout, consumed by ``build_hsic_pair_mask``.  With
-  ``order_exclusion_existence="sample"`` the training-time existence is the
-  step's ``Bernoulli(pi)`` draw instead (with hard gates and the hard order
-  path it is exactly the applied DAG).  The exclusion graph always uses the
-  order, also when ``order_sampling="none"``.
+* Detached (default): ``score_tensor_for_sparsity`` is the step's sampled
+  edge (eval: thresholded), child <- parent.
 * Attached (ablation): :meth:`soft_descendant_scores` returns the
-  differentiable soft closure of the relaxed ``pi * M``.
+  differentiable soft closure of the relaxed ``pi_S * M``.
 """
 
 from typing import Dict, Optional
@@ -149,8 +91,12 @@ __all__ = ["OrderFactorizedSelfAttention", "log_sinkhorn", "hard_assignment"]
 
 _STAGES = ("recon", "structure")
 _GATE_MODES = ("hard", "soft")
-_RECON_GATE_OPTS = ("gated", "softmax", "softmax_prenorm", "none")
+_RECON_GATE_OPTS = ("gated", "none")
 _STRUCT_GATE_OPTS = ("gated", "directional_free", "none")
+# G_S x order combination (any G_S architecture):
+#   soft: one Bernoulli per DIRECTED pair from pi_S * M (cycles allowed)
+#   hard: Bernoulli(pi_S) x hard permutation order (always a DAG)
+_COMBINE = ("soft", "hard")
 # Order sampling per stage.  "oriented" is the hard order with a dedicated
 # Gumbel scale and a per-step orientation (driven by trainer / forecaster).
 _ORDER_SAMPLING = {
@@ -160,8 +106,6 @@ _ORDER_SAMPLING = {
 _ORIENTATIONS = ("causal", "anticausal")
 _R_INITS = ("flat", "random")
 _TNORMS = ("min", "prod")
-_EXCL_EXISTENCE = ("threshold", "sample")
-_STRUCT_INITS = ("constant", "recon")
 
 
 def log_sinkhorn(log_alpha: torch.Tensor, n_iters: int) -> torch.Tensor:
@@ -217,35 +161,20 @@ class OrderFactorizedSelfAttention(BKDMixin, nn.Module):
         order_detach_exclusion: Detached hard exclusion (True) or attached
             soft closure (False, ablation).  Read by the forecaster.
         order_exclusion_tnorm: T-norm of the soft closure (``"min"``/``"prod"``).
-        order_exclusion_existence: Existence of the detached exclusion graph
-            in training: ``"threshold"`` (``pi > thr``) or ``"sample"``
-            (``Bernoulli(pi)``, the step's draw).  Eval always thresholds.
-        recon_gate_opt: Reconstruction selector ``G_R``
-            (``adaptive_training.recon.gate_opt``): ``"gated"`` (Hard-Concrete
-            gate), ``"softmax"`` (row softmax of ``S_sym`` over the available
-            parents), ``"softmax_prenorm"`` (softmax without the order,
-            then multiplied by it) or ``"none"`` (all-ones; queries frozen).
-        struct_gate_opt: Structural selector ``G_S``
-            (``adaptive_training.structure.gate_opt``): ``"gated"`` or
-            ``"none"``.  Applied in structure forwards only.
-        struct_att_selector_init_logit: Initial ``G_S`` logit.  2.0 gives
-            ``pi_S ~ 0.88`` (mostly open) while ~18% of the Hard-Concrete
-            draws stay unclamped (with gradient) at beta = 0.5; higher
-            values open the gate further but starve it of gradient.
-            Used only with ``struct_att_selector_init="constant"``.
-        struct_att_selector_init: ``"constant"`` (all logits =
-            ``struct_att_selector_init_logit``) or ``"recon"``: ONE copy of the
-            G_R existence logits ``S_sym - edge_offset`` (so ``pi_S = pi_R``)
-            at the first forward after :meth:`request_struct_selector_sync`
-            (called by the adaptive trainer on entering the first structure
-            phase).  The persistent buffer ``struct_selector_synced`` prevents
-            a second copy, also after a checkpoint reload.
-        shared_att_selector: ONE selector (``struct_gate_logits``) applied in
-            every forward; the two toggles select which stages train it (see
-            module docstring).  Incompatible with
-            ``struct_att_selector_init="recon"``.
-        batch_key_dropout*: BKD settings (see ``BKDMixin``); usually driven
-            per phase by the adaptive trainer.
+        recon_gate_opt: ``G_R`` (``adaptive_training.recon.gate_opt``):
+            ``"gated"`` (Hard-Concrete mixing gate) or ``"none"``
+            (all-ones; queries frozen).
+        struct_gate_opt: ``G_S`` architecture
+            (``adaptive_training.structure.gate_opt``): ``"gated"``,
+            ``"directional_free"`` or ``"none"``.
+        struct_att_selector_init_logit: Initial gated ``G_S`` logit
+            (``pi_S = sigmoid(logit - l0_offset)``); e.g. 5 keeps G_S
+            practically open until it is trained.
+        struct_combine: ``G_S`` x order combination, ``"soft"`` or
+            ``"hard"`` (``adaptive_training.structure.combine``; see module
+            docstring).
+        batch_key_dropout*: BKD settings (see ``BKDMixin``); applied in
+            reconstruction forwards only, driven per phase by the trainer.
     """
 
     def __init__(
@@ -268,12 +197,10 @@ class OrderFactorizedSelfAttention(BKDMixin, nn.Module):
         order_existence_threshold: float = 0.5,
         order_detach_exclusion: bool = True,
         order_exclusion_tnorm: str = "min",
-        order_exclusion_existence: str = "threshold",
         recon_gate_opt: str = "gated",
         struct_gate_opt: str = "none",
         struct_att_selector_init_logit: float = 2.0,
-        struct_att_selector_init: str = "constant",
-        shared_att_selector: bool = False,
+        struct_combine: str = "hard",
         batch_key_dropout: Optional[float] = None,
         batch_key_dropout_p_final: Optional[float] = None,
         batch_key_dropout_annealing_batches: Optional[int] = None,
@@ -318,51 +245,24 @@ class OrderFactorizedSelfAttention(BKDMixin, nn.Module):
             raise ValueError(
                 f"order_existence_threshold must be in (0, 1), got {order_existence_threshold!r}."
             )
-        if order_exclusion_existence not in _EXCL_EXISTENCE:
-            raise ValueError(
-                f"order_exclusion_existence must be one of {_EXCL_EXISTENCE}, "
-                f"got {order_exclusion_existence!r}."
-            )
         if order_exclusion_tnorm not in _TNORMS:
             raise ValueError(
                 f"order_exclusion_tnorm must be one of {_TNORMS}, got {order_exclusion_tnorm!r}."
             )
-        if struct_att_selector_init not in _STRUCT_INITS:
-            raise ValueError(
-                f"struct_att_selector_init must be one of {_STRUCT_INITS}, "
-                f"got {struct_att_selector_init!r}.")
         if recon_gate_opt not in _RECON_GATE_OPTS:
             raise ValueError(
                 f"recon gate_opt must be one of {_RECON_GATE_OPTS}, got {recon_gate_opt!r}.")
         if struct_gate_opt not in _STRUCT_GATE_OPTS:
             raise ValueError(
                 f"structure gate_opt must be one of {_STRUCT_GATE_OPTS}, got {struct_gate_opt!r}.")
+        if struct_combine not in _COMBINE:
+            raise ValueError(
+                f"structure combine must be one of {_COMBINE}, got {struct_combine!r}.")
         # Both 'none' is the order-only ablation (graph = full DAG of the order).
         recon_on = recon_gate_opt != "none"
         struct_on = struct_gate_opt != "none"
         self.directional_free = struct_gate_opt == "directional_free"
         self.selector_transition_m = 0.0
-        if self.directional_free and (shared_att_selector or struct_att_selector_init == "recon"):
-            raise ValueError("directional_free requires an independent selector with constant init.")
-        if shared_att_selector and not (recon_on or struct_on):
-            raise ValueError(
-                "shared_att_selector with both gate_opt 'none': the shared G "
-                "would never be trained.")
-        if struct_att_selector_init == "recon" and not (struct_on and recon_on):
-            raise ValueError(
-                "struct_att_selector_init='recon' requires recon.gate_opt != "
-                "'none' and structure.gate_opt == 'gated'.")
-        if shared_att_selector and struct_gate_opt == "none":
-            raise ValueError("shared_att_selector requires structure.gate_opt='gated'.")
-        if shared_att_selector and recon_gate_opt in ("softmax", "softmax_prenorm"):
-            raise ValueError(
-                "shared_att_selector is incompatible with recon.gate_opt="
-                "'softmax' (the shared G is a multiplicative gate).")
-        if struct_att_selector_init == "recon" and recon_gate_opt in ("softmax", "softmax_prenorm"):
-            raise ValueError(
-                "struct_att_selector_init='recon' is incompatible with "
-                "recon.gate_opt='softmax': softmax scores are not existence "
-                "logits and cannot seed G_S.")
 
         self.num_nodes = N
         self.dropout = nn.Dropout(attention_dropout)
@@ -397,29 +297,14 @@ class OrderFactorizedSelfAttention(BKDMixin, nn.Module):
         self.existence_threshold = float(order_existence_threshold)
         self.detach_exclusion = bool(order_detach_exclusion)
         self.exclusion_tnorm = str(order_exclusion_tnorm)
-        self.exclusion_existence = str(order_exclusion_existence)
         self.recon_gate_opt = str(recon_gate_opt)
         self.struct_gate_opt = str(struct_gate_opt)
         self.recon_selector_on = recon_on
         self.struct_selector_on = struct_on
-        # softmax: G_R is a row softmax of S_sym over the AVAILABLE parents
-        # (order / BKD masks renormalize); G_S still multiplies afterwards.
-        # softmax_prenorm: softmax over the available parents WITHOUT the
-        # order, then multiplied by the order mask (no renormalization over
-        # the order: early rows lose mass, a first-placed node gets zero).
-        self.recon_softmax = self.recon_gate_opt in ("softmax", "softmax_prenorm")
-        self.softmax_prenorm = self.recon_gate_opt == "softmax_prenorm"
-        # Shared mode: ONE existence matrix (struct_gate_logits) applied in
-        # every forward; the toggles then select WHICH stages train it
-        # (recon loss / structural loss) instead of which selector exists.
-        self.shared_selector = bool(shared_att_selector)
-        # Handoff mode (shared + "recon" init): G_R alone until the one-off
-        # copy G_S <- G_R, then G_S alone in every forward (G_R retired).
-        # After the handoff only the structural loss trains G_S; recon
-        # forwards apply it detached.
-        self.handoff = self.shared_selector and str(struct_att_selector_init) == "recon"
+        # How G_S and the order combine into the sampled edge (any G_S).
+        self.combine = str(struct_combine)
+        # Sampling of the G_R mixing gate (both stages): hard | soft.
         self.gate_mode = "hard"
-        self.struct_gate_mode = "soft"     # gate of relaxed (structure) forwards
         self._init_bkd(batch_key_dropout, batch_key_dropout_p_final,
                        batch_key_dropout_annealing_batches,
                        batch_key_dropout_min_keys, batch_key_dropout_deterministic,
@@ -429,12 +314,13 @@ class OrderFactorizedSelfAttention(BKDMixin, nn.Module):
         # detached soft M_actual.  The ramp fraction is a persistent buffer
         # (registered only when enabled) driven by set_bkd_guide_epoch.
         self.bkd_guide = self._parse_bkd_guide(bkd_order_guided)
-        # Set by the forecaster (training.anticausal_selector_grad = none).
-        self.anticausal_detach_direction = False
         if self.bkd_guide is not None:
             if batch_key_dropout is None:
                 raise ValueError("bkd_order_guided requires batch_key_dropout (uniform rate).")
             self.register_buffer("bkd_guide_frac", torch.zeros(()))
+            # Ramp start (persistent, so a latched start survives a resume).
+            self.register_buffer("bkd_guide_start",
+                                 torch.tensor(float(self.bkd_guide["start_epoch"])))
         self.orientation = "causal"
         # Banded (top-k) Sinkhorn half-width; None = dense (default).
         self.order_window: Optional[int] = None
@@ -445,20 +331,14 @@ class OrderFactorizedSelfAttention(BKDMixin, nn.Module):
         init = torch.zeros(N) if order_r_init == "flat" else 0.01 * torch.randn(N)
         self.order_scores = nn.Parameter(init)
 
-        # Structural selector G_S: free symmetric logits (only the strict
-        # upper triangle is read).  The name ``struct_gate_logits`` is matched
-        # by gradient_routing.STRUCTURAL_PATTERNS.  In shared mode this is THE
-        # selector, so it exists whenever shared_selector is on.
+        # Structural selector G_S: gated = free symmetric logits (only the
+        # strict upper triangle is read); directional_free = one logit per
+        # unordered pair.  The name ``struct_gate_logits`` is matched by
+        # gradient_routing.STRUCTURAL_PATTERNS.
         self.struct_gate_logits = (
             nn.Parameter(torch.zeros(N * (N - 1) // 2) if self.directional_free else
                          torch.full((N, N), float(struct_att_selector_init_logit)))
-            if (self.struct_selector_on or self.shared_selector) else None)
-        # One-off copy from G_R ("recon" init).  The buffer is registered only
-        # in that mode, so "constant" state dicts are unchanged.
-        self.struct_init = str(struct_att_selector_init)
-        self._struct_sync_pending = False
-        if self.struct_init == "recon":
-            self.register_buffer("struct_selector_synced", torch.zeros((), dtype=torch.uint8))
+            if self.struct_selector_on else None)
 
         # Fixed decreasing, zero-centred position levels and position mask.
         k = torch.arange(1, N + 1, dtype=torch.float32)
@@ -497,22 +377,25 @@ class OrderFactorizedSelfAttention(BKDMixin, nn.Module):
         if cfg is None:
             return None
         cfg = dict(cfg)
+        if "source" in cfg:
+            raise ValueError("bkd_order_guided.source was removed: the guide follows "
+                             "adaptive_training.structure.combine (soft: pi_S * M, "
+                             "hard: the step's sampled edge).")
         unknown = set(cfg) - {"enabled", "p_selected", "p_unselected",
-                              "start_epoch", "anneal_epochs", "source"}
+                              "start_epoch", "anneal_epochs"}
         if unknown:
             raise ValueError(f"bkd_order_guided: unknown keys {sorted(unknown)}.")
         if not cfg.get("enabled", False):
             return None
+        start = cfg.get("start_epoch", 0.0)
+        # "on_structure": the ramp starts at the first structure-phase entry,
+        # latched at runtime by the adaptive trainer (set_bkd_guide_start).
+        on_structure = start == "on_structure"
         out = {"p_selected": float(cfg.get("p_selected", 0.05)),
                "p_unselected": float(cfg.get("p_unselected", 0.85)),
-               "start_epoch": float(cfg.get("start_epoch", 0.0)),
+               "start_epoch": math.inf if on_structure else float(start),
                "anneal_epochs": float(cfg.get("anneal_epochs", 0.0)),
-               # hard: the step's sampled M_actual (what the structural
-               # forward conditions on); soft: relaxed M_actual, which
-               # flattens towards 0.5 when tau is large.
-               "source": str(cfg.get("source", "hard"))}
-        if out["source"] not in ("hard", "soft"):
-            raise ValueError(f"bkd_order_guided.source must be hard or soft, got {out['source']!r}.")
+               "on_structure": on_structure}
         if not 0.0 < out["p_selected"] < out["p_unselected"] < 1.0:
             raise ValueError("bkd_order_guided needs 0 < p_selected < p_unselected < 1, "
                              f"got {out['p_selected']}, {out['p_unselected']}.")
@@ -534,29 +417,62 @@ class OrderFactorizedSelfAttention(BKDMixin, nn.Module):
         pos = torch.arange(N, device=P_hard.device)
         return (pos.view(1, N) - rank.view(N, 1)).abs() <= self.order_window
 
-    def _order_actual(self, M, M_hard, pi, B_learn, direction, edge_draw):
-        """(soft, hard) M_actual, source -> target, no orientation applied.
+    def edge_prob(self) -> torch.Tensor:
+        """P(edge open) of the G_S architecture, ``(N, N)`` source -> target,
+        zero diagonal.  The ONLY architecture-specific quantity of the edge:
 
-        * no G_S: soft = M (eval: noiseless M_hard), hard = M_hard;
-        * gated / shared G_S: soft = pi_S * M, hard = B_S * M_hard (eval:
-          thresholded existence), where pi = off without G_S;
-        * directional_free: soft = M * D, hard = the step's edge draw if
-          any, else thresholded D * M_hard.
-        Soft carries the gradient of M and pi; callers detach as needed.
+        * none: 1 off the diagonal (edge = full DAG of the order);
+        * gated: symmetric ``sigmoid(logits - l0_offset)``;
+        * directional_free: ``D`` with ``D + D^T = 1`` (annealed from 1 by
+          ``selector_transition_m``).
         """
-        M_ord = M if self.training else M_hard
-        if direction is not None:
-            soft = M_ord * direction
-            if edge_draw is not None:
-                hard = edge_draw
-            else:
-                hard = (direction.detach() > self.existence_threshold).to(M.dtype) * M_hard
-            return soft, hard
-        soft = pi * M_ord
-        if self.training and B_learn is not None:
-            hard = B_learn * M_hard
+        N = self.num_nodes
+        dev, dt = self.order_scores.device, self.order_scores.dtype
+        off = 1.0 - torch.eye(N, device=dev, dtype=dt)
+        if not self.struct_selector_on:
+            return off
+        if self.directional_free:
+            return self.effective_directional_gate()
+        return torch.sigmoid(self._struct_logits() - self._l0_offset) * off
+
+    def _combine_edge(self, pi_S, M, M_hard, noise):
+        """Sampled edge of a TRAINING structural forward (source -> target).
+
+        Returns ``(prob, draw)``: ``prob`` is the relaxed edge probability
+        (carries the gradient of pi_S and M), ``draw`` the detached 0/1
+        edge.  The straight-through applied edge is
+        ``draw + prob - prob.detach()``.
+
+        * soft: ``prob = pi_S * M``; one independent Bernoulli per DIRECTED
+          pair.  Cycles (incl. 2-cycles) are possible while M is soft and
+          vanish as M hardens (``M_ij + M_ji = 1``).
+        * hard: ``draw = B * M_hard`` with ``B ~ Bernoulli(pi_S)`` (symmetric
+          for gated, per direction otherwise); always a DAG.
+        """
+        prob = pi_S * M
+        u = noise["edge"]
+        if self.combine == "soft":
+            draw = (u < prob.detach()).to(prob.dtype)
         else:
-            hard = (pi.detach() > self.existence_threshold).to(M.dtype) * M_hard
+            if self.directional_free:
+                B = (u < pi_S.detach()).to(prob.dtype)
+            else:
+                B = self._mirror_upper((u < pi_S.detach()).to(prob.dtype))
+            draw = B * M_hard
+        off = 1.0 - torch.eye(self.num_nodes, device=prob.device, dtype=prob.dtype)
+        return prob, draw * off
+
+    def _eval_edge(self, pi_S, M_hard):
+        """Deterministic edge: thresholded existence x noiseless hard order."""
+        return (pi_S.detach() > self.existence_threshold).to(M_hard.dtype) * M_hard
+
+    def _order_actual(self, M, M_hard, pi_S, edge_draw):
+        """(soft, hard) M_actual, source -> target, no orientation applied:
+        soft = ``pi_S * M`` (eval: ``pi_S * M_hard``), hard = the step's
+        sampled edge in training, the thresholded edge in eval.
+        Soft carries the gradient of M and pi_S; callers detach as needed."""
+        soft = pi_S * (M if self.training else M_hard)
+        hard = edge_draw if edge_draw is not None else self._eval_edge(pi_S, M_hard)
         return soft, hard
 
     def set_bkd_guide_epoch(self, epoch: float) -> float:
@@ -565,10 +481,20 @@ class OrderFactorizedSelfAttention(BKDMixin, nn.Module):
         if self.bkd_guide is None:
             return 0.0
         from causaliT.core.modules.extra_layers import bkd_guide_fraction
-        s = bkd_guide_fraction(epoch, self.bkd_guide["start_epoch"],
-                               self.bkd_guide["anneal_epochs"])
+        start = float(self.bkd_guide_start)
+        s = 0.0 if math.isinf(start) else bkd_guide_fraction(
+            epoch, start, self.bkd_guide["anneal_epochs"])
         self.bkd_guide_frac.fill_(s)
         return s
+
+    def set_bkd_guide_start(self, epoch: float) -> bool:
+        """Latch the guided-BKD ramp start (``start_epoch: on_structure``).
+        No-op (False) when disabled, not deferred, or already latched."""
+        if (self.bkd_guide is None or not self.bkd_guide["on_structure"]
+                or not math.isinf(float(self.bkd_guide_start))):
+            return False
+        self.bkd_guide_start.fill_(float(epoch))
+        return True
 
     def bkd_guided_drop(self, p_uniform: float, m_actual: torch.Tensor) -> torch.Tensor:
         """Per-pair drop probability (child <- parent) for guided BKD.
@@ -603,12 +529,11 @@ class OrderFactorizedSelfAttention(BKDMixin, nn.Module):
         """Select the forward of a training stage.
 
         Args:
-            stage: ``"recon"`` or ``"structure"``.  Decides which selector
-                is applied / trained (see module docstring).
+            stage: ``"recon"`` or ``"structure"`` (see module docstring).
             gate_sampling: ``"hard"`` (straight-through Bernoulli) or
-                ``"soft"`` (Hard-Concrete) gate of THIS stage; None keeps
-                the stage's current value.  Ignored by ``gate_opt="softmax"``
-                (deterministic weights).
+                ``"soft"`` (Hard-Concrete) sampling of the G_R mixing gate;
+                None keeps the current value.  G_S is always sampled inside
+                the edge (``struct_combine``).
             order_sampling: applied order mask of this stage; None keeps the
                 current value.  recon: none | hard | soft | oriented;
                 structure: soft | hard | hard_st | none.
@@ -627,12 +552,15 @@ class OrderFactorizedSelfAttention(BKDMixin, nn.Module):
                 f"got {order_sampling!r}.")
         self.stage = stage
         if gate_sampling is not None:
-            if stage == "recon":
-                self.gate_mode = gate_sampling
-            else:
-                self.struct_gate_mode = gate_sampling
-        if order_sampling is not None:
-            self.order_sampling = order_sampling
+            self.gate_mode = gate_sampling
+        self.order_sampling = order_sampling
+
+    def policy_state(self):
+        """Snapshot of the stage policy (restore with :meth:`restore_policy`)."""
+        return (self.stage, self.order_sampling, self.gate_mode)
+
+    def restore_policy(self, state) -> None:
+        self.stage, self.order_sampling, self.gate_mode = state
 
     def set_orientation(self, mode: str) -> None:
         """Select the applied orientation: ``"causal"`` (G * M) or
@@ -640,25 +568,6 @@ class OrderFactorizedSelfAttention(BKDMixin, nn.Module):
         if mode not in _ORIENTATIONS:
             raise ValueError(f"orientation must be one of {_ORIENTATIONS}, got {mode!r}.")
         self.orientation = mode
-
-    def request_struct_selector_sync(self) -> bool:
-        """Arm the one-off ``G_S <- G_R`` copy (``"recon"`` init only); it is
-        applied at the next forward.  Returns True if a copy is pending."""
-        if self.struct_init == "recon" and not bool(self.struct_selector_synced):
-            self._struct_sync_pending = True
-        return self._struct_sync_pending
-
-    @property
-    def struct_selector_is_synced(self) -> bool:
-        return self.struct_init == "recon" and bool(self.struct_selector_synced)
-
-    @property
-    def shared_active(self) -> bool:
-        """True when the single shared G drives every forward: always in
-        plain shared mode, only after the copy in handoff mode."""
-        if self.handoff:
-            return bool(self.struct_selector_synced)
-        return self.shared_selector
 
     def set_edge_offset(self, value: float) -> None:
         """Set the deterministic existence offset (adaptive-trainer drift)."""
@@ -681,13 +590,8 @@ class OrderFactorizedSelfAttention(BKDMixin, nn.Module):
             "gumbel": -torch.log(-torch.log(_u())),
             "hc": _u(),
             "bern": _u(),
+            "edge": _u(),       # edge draw of the G_S x order combination
         }
-        # Drawn last and only when needed, so runs without the structural
-        # selector keep the exact same random stream.
-        if self.struct_selector_on or self.shared_selector:
-            self._noise["hc_s"] = _u()
-        if self.directional_free:
-            self._noise["edge"] = _u()
 
     def sample_epoch_order(self) -> torch.Tensor:
         """Hard permutation of the CURRENT noise (draw it first via resample)."""
@@ -737,36 +641,6 @@ class OrderFactorizedSelfAttention(BKDMixin, nn.Module):
         """Hard-Concrete inclusion probability ``P(z > 0)``."""
         return torch.sigmoid(S_sym - self._l0_offset - self.edge_offset)
 
-    @staticmethod
-    def _masked_softmax(
-        scores: torch.Tensor,
-        avail: torch.Tensor,
-        prior: Optional[torch.Tensor] = None,
-    ) -> torch.Tensor:
-        """Row softmax over the available entries, with an optional prior.
-
-        ``W_ij = avail_ij * prior_ij * exp(s_ij) / sum_k avail_ik * prior_ik * exp(s_ik)``,
-        i.e. ``softmax_j(s_ij + log prior_ij)`` with ``avail == 0`` as -inf.
-        Log-domain normalization avoids underflow from unavailable maxima.
-        Exact zero priors have zero gradient by convention; positive priors
-        retain the log-prior gradient. Rows with no mass are zero.
-
-        Args:
-            scores: ``(N, N)`` logits (child <- parent).
-            avail: ``(N, N)`` binary availability (0 = hard-masked).
-            prior: optional ``(N, N)`` soft mask in [0, 1] (e.g. relaxed order).
-        """
-        is_av = avail > 0
-        logits = scores
-        if prior is not None:
-            is_av = is_av & (prior > 0)
-            safe_prior = torch.where(is_av, prior, torch.ones_like(prior))
-            logits = logits + safe_prior.log()
-        has_mass = is_av.any(dim=-1, keepdim=True)
-        logits = logits.masked_fill(~is_av, float("-inf"))
-        logits = torch.where(has_mass, logits, torch.zeros_like(logits))
-        return torch.softmax(logits, dim=-1).masked_fill(~is_av, 0.0)
-
     def _struct_logits(self) -> torch.Tensor:
         """Architecture-specific logits: symmetric existence or skew direction."""
         if self.directional_free:
@@ -791,19 +665,6 @@ class OrderFactorizedSelfAttention(BKDMixin, nn.Module):
         m = self.selector_transition_m
         return m * off + (1 - m) * gate
 
-    @staticmethod
-    def _sample_pair_edges(prob, uniform):
-        """One categorical draw per pair: forward, reverse, or absent.
-
-        Normalize only if finite Sinkhorn iterations produce pair mass > 1.
-        Return the draw and the probability used by the ST surrogate.
-        """
-        prob = prob / (prob + prob.T).clamp_min(1.0)
-        forward = torch.triu((uniform < prob).to(prob.dtype), diagonal=1)
-        reverse = torch.triu(((uniform >= prob) & (uniform < prob + prob.T)).to(
-            prob.dtype), diagonal=1)
-        return forward + reverse.T, prob
-
     def _recon_pi(self, query: torch.Tensor, key: torch.Tensor, off: torch.Tensor):
         """``(S_sym, pi_R)``; ``(None, off)`` with the selector off."""
         if not self.recon_selector_on:
@@ -811,21 +672,24 @@ class OrderFactorizedSelfAttention(BKDMixin, nn.Module):
         S_sym = self._existence_score(query, key)
         return S_sym, self.inclusion_prob(S_sym) * off
 
-    def structural_pi(self, query: torch.Tensor, key: torch.Tensor) -> torch.Tensor:
-        """Existence of the EDGE: ``pi_S`` (or the shared G) when the
-        structural selector is on, else all-ones (edge = full DAG of the
-        order).  ``pi_R`` never enters the edge: ``G_R`` is a reconstruction
-        mixing weight, not an edge existence."""
-        off = 1.0 - torch.eye(self.num_nodes, device=query.device, dtype=query.dtype)
-        if self.directional_free:
-            return off  # Pair existence stays one; direction must not censor the loss.
-        if self.shared_active:
-            # No edge_offset: the shared G is the learned existence in every
-            # phase and its gate is centred at the l0 offset only.
-            return torch.sigmoid(self._struct_logits() - self._l0_offset) * off
-        if self.struct_selector_on and not (self.handoff and not self.shared_active):
-            return torch.sigmoid(self._struct_logits() - self._l0_offset) * off
-        return off
+    def _recon_gate(self, S_sym, pi_R, noise, off):
+        """G_R mixing gate (both stages): hard = straight-through Bernoulli
+        of pi_R, soft = Hard-Concrete sample.  Eval thresholds / is
+        deterministic.  All-ones when the recon selector is off."""
+        if not self.recon_selector_on:
+            return off
+        if self.gate_mode == "hard":
+            if self.training:
+                B = self._mirror_upper((noise["bern"] < pi_R.detach()).to(pi_R.dtype))
+                return B + pi_R - pi_R.detach()
+            return (pi_R.detach() > self.existence_threshold).to(pi_R.dtype)
+        if self.training:
+            u = noise["hc"]
+            eps = self._mirror_upper(torch.log(u) - torch.log1p(-u))
+            s_e = torch.sigmoid((eps + S_sym - self.edge_offset) / self.beta)
+        else:
+            s_e = torch.sigmoid((S_sym - self.edge_offset) / self.beta)
+        return (s_e * (self.zeta - self.gamma) + self.gamma).clamp(0.0, 1.0) * off
 
 
     # ------------------------------------------------------------------
@@ -861,52 +725,23 @@ class OrderFactorizedSelfAttention(BKDMixin, nn.Module):
             )
 
         off = 1.0 - torch.eye(N, device=query.device, dtype=query.dtype)
-        # pi_R: G_R inclusion probability of the MIXING gate only (never the
-        # edge).  pi_S / shared G: existence of the EDGE (posterior, exclusion
-        # graph, L0); without G_S the edge is the full DAG of the order
-        # (pi = off), so nothing from reconstruction enters the structure.
         is_struct = self.stage == "structure"
-        if self._struct_sync_pending:
-            # One-off G_S <- G_R: identical existence (pi_S = pi_R) and, with
-            # G_S's offset fixed at 0, the identical relaxed gate.  Done
-            # before the selector choice so handoff mode switches to G_S in
-            # this very forward.
-            with torch.no_grad():
-                S_copy = self._existence_score(query, key)
-                self.struct_gate_logits.copy_(S_copy - self.edge_offset)
-                self.struct_selector_synced.fill_(1)
-            self._struct_sync_pending = False
-        shared = self.shared_active
-        # Handoff mode before the copy: G_S does not exist yet in the
-        # forwards; G_R is the only selector (also on the relaxed path).
-        struct_on = self.struct_selector_on and not (self.handoff and not shared)
-        if shared:
-            S_sym, pi_R = None, off
-            L_S = self._struct_logits()
-            if self.handoff:
-                # Post-handoff: only the structural loss trains G_S; recon
-                # forwards apply it detached.
-                train_stage = is_struct
-            else:
-                train_stage = self.struct_selector_on if is_struct else self.recon_selector_on
-            L_use = L_S if train_stage else L_S.detach()
-            pi = torch.sigmoid(L_use - self._l0_offset) * off
-        else:
-            # Includes handoff mode before the copy: G_R from query/key,
-            # trained by the reconstruction loss.
-            S_sym, pi_R = self._recon_pi(query, key, off)
-        if not shared:
-            if struct_on and not self.directional_free:
-                L_S = self._struct_logits()
-                pi = torch.sigmoid(L_S - self._l0_offset) * off
-            else:
-                pi = off
-        theta = self.theta()
         noise = self._get_noise() if self.training else None
-        perturbed = theta + self.noise_scale * noise["gumbel"] if self.training else theta
 
-        # Relaxed order (also feeds the posterior / soft closure) and the
-        # hard order of THIS step (same noise).
+        # G_R: reconstruction mixing gate (part of the regressor, both
+        # stages).  In structure forwards it is applied DETACHED: the edge
+        # only realises a key subset of the same regressor, as BKD does.
+        S_sym, pi_R = self._recon_pi(query, key, off)
+        G_R = self._recon_gate(S_sym, pi_R, noise, off)
+        if is_struct:
+            G_R = G_R.detach()
+
+        # G_S: P(edge open), the only architecture-specific quantity.
+        pi_S = self.edge_prob()
+
+        # Order: relaxed Sinkhorn P and the step's hard permutation (same noise).
+        theta = self.theta()
+        perturbed = theta + self.noise_scale * noise["gumbel"] if self.training else theta
         if self.training and self._epoch_P_hard is not None:
             P_hard = self._epoch_P_hard.to(perturbed)
         else:
@@ -914,178 +749,67 @@ class OrderFactorizedSelfAttention(BKDMixin, nn.Module):
         logits = perturbed / self.perm_tau
         if self.order_window is not None and self.order_window < N - 1:
             # Banded (top-k) Sinkhorn: node i may only occupy positions
-            # within +-w of its rank in THIS step's hard sample, so pairs
-            # far apart in the sample get an exact 0/1 order entry.
+            # within +-w of its rank in THIS step's hard sample.
             logits = logits.masked_fill(~self._window_band(P_hard), float("-inf"))
         P = log_sinkhorn(logits, self.sinkhorn_iters)
         M = self.order_mask(P)                              # source -> target
         M_hard = self.order_mask(P_hard)
 
-        # Applied order (source -> target) of this stage, as a pair
-        # (M_soft, M_hard_app): M_soft carries the gradient (None = no
-        # gradient path), M_hard_app the forward value of hard sampling.
-        #   soft     -> (M, None)            relaxed Sinkhorn mask
-        #   hard     -> (None, M_hard)       sampled hard order, detached
-        #   hard_st  -> (M, M_hard)          hard forward, relaxed gradient
-        #   oriented -> (None, M_rec)        hard order at the recon Gumbel
-        #               scale (docs/ideas/ORIENTED_RECON_SAMPLING.md)
-        #   none     -> (None, None)         no order mask
-        # Recon forwards never train the order: their M is detached.
-        # The structural M_hard (posterior / exclusion) is unchanged.
-        osamp = self.order_sampling
-        if osamp == "oriented" and self.training and self.recon_noise_scale is not None:
-            M_rec = self.order_mask(hard_assignment(
-                theta + self.recon_noise_scale * noise["gumbel"]))
-        else:
-            M_rec = M_hard
-        M_rel = M if is_struct else M.detach()
-        if osamp == "soft":
-            M_soft, M_hard_app = M_rel, None
-        elif osamp == "hard_st":
-            # Eval keeps the relaxed mask (as the former straight-through flag).
-            M_soft, M_hard_app = (M_rel, M_hard) if self.training else (M_rel, None)
-        elif osamp in ("hard", "oriented"):
-            M_soft, M_hard_app = None, M_rec
-        else:
-            M_soft, M_hard_app = None, None
-        # Applied orientation: the anti-causal pass flips every selected edge
-        # (each node then attends to its selected LATER nodes).
-        if self.orientation == "anticausal":
-            M_soft = None if M_soft is None else M_soft.transpose(0, 1)
-            M_hard_app = None if M_hard_app is None else M_hard_app.transpose(0, 1)
-        # Multiplicative applied order (gated mode): ST combination for hard_st.
-        if M_soft is not None and M_hard_app is not None:
-            M_mult = M_hard_app + M_soft - M_soft.detach()
-        elif M_soft is not None:
-            M_mult = M_soft
-        elif M_hard_app is not None:
-            M_mult = M_hard_app
-        else:
-            M_mult = off
-
-        def _relaxed_gate(logits, noise_key, offset):
-            if self.training:
-                u = noise[noise_key]
-                eps = self._mirror_upper(torch.log(u) - torch.log1p(-u))
-                s_e = torch.sigmoid((eps + logits - offset) / self.beta)
-            else:
-                s_e = torch.sigmoid((logits - offset) / self.beta)
-            return (s_e * (self.zeta - self.gamma) + self.gamma).clamp(0.0, 1.0) * off
-
-        # Step's Bernoulli draws (train only, same uniforms): of pi_R for the
-        # hard reconstruction MIXING gate, of the EDGE existence pi for the
-        # exclusion graph (all-ones without G_S).
+        # Edge of THIS step (source -> target).  Training: G_S x order
+        # combined and sampled per ``combine``; eval: thresholded existence
+        # x noiseless hard order.
         if self.training:
-            base_draw = pi.detach() if shared else pi_R.detach()
-            B_draw = self._mirror_upper((noise["bern"] < base_draw).to(pi.dtype))
-            B_learn = self._mirror_upper((noise["bern"] < pi.detach()).to(pi.dtype))
+            prob, edge_draw = self._combine_edge(pi_S, M, M_hard, noise)
         else:
-            B_draw = B_learn = None
+            prob, edge_draw = pi_S * M_hard, None
+        edge_hard = edge_draw if edge_draw is not None else self._eval_edge(pi_S, M_hard)
 
-        # 1) Structural or shared gate, followed by separate G_R composition.
-        #    structure: G_S if on, else G_R (soft, or ST Bernoulli of the
-        #    learned pi when struct_gate_mode == "hard");
-        #    reconstruction: G_R per gate_mode.
-        #    Shared mode: the shared G everywhere, per the stage's gate mode.
-        #    recon gate_opt="softmax": G_R is NOT a multiplicative gate; it
-        #    is the row softmax W built in step 2, so G = 1 except for G_S
-        #    in structure forwards (multiplies W, no renormalization).
-        if is_struct and self.directional_free:
-            G = off  # G_S is composed with the order below, before sampling.
-        elif self.recon_softmax:
-            if is_struct and struct_on:
-                if self.struct_gate_mode == "hard":
-                    G = (B_learn + pi - pi.detach()) if self.training else \
-                        (pi.detach() > self.existence_threshold).to(pi.dtype)
-                else:
-                    G = _relaxed_gate(L_S, "hc_s", 0.0)
-            else:
-                G = off
-        elif shared:
-            if is_struct:
-                if self.struct_gate_mode == "hard":
-                    G = (B_learn + pi - pi.detach()) if self.training else \
-                        (pi.detach() > self.existence_threshold).to(pi.dtype)
-                else:
-                    G = _relaxed_gate(L_use, "hc_s", 0.0)
-            elif self.gate_mode == "hard":
-                G = (B_draw + pi - pi.detach()) if self.training else \
-                    (pi.detach() > self.existence_threshold).to(pi.dtype)
-            else:
-                G = _relaxed_gate(L_use, "hc", self.edge_offset)
-        elif is_struct and self.struct_gate_mode == "hard" and (
-                self.struct_selector_on or self.recon_selector_on):
-            # Hard structure gates: ST Bernoulli of the MIXING gate: the edge
-            # existence pi_S when G_S is on, else the G_R inclusion pi_R.
-            # Eval thresholds it.
-            pi_mix = pi if struct_on else pi_R
-            B_mix = B_learn if struct_on else B_draw
-            if self.training:
-                G = B_mix + pi_mix - pi_mix.detach()
-            else:
-                G = (pi_mix.detach() > self.existence_threshold).to(pi_mix.dtype)
-        elif is_struct and struct_on:
-            G = _relaxed_gate(L_S, "hc_s", 0.0)
-        elif not self.recon_selector_on:
-            G = off
-        elif not is_struct and self.gate_mode == "hard":
-            if self.training:
-                G = B_draw + pi_R - pi_R.detach()           # straight-through
-            else:
-                G = (pi_R.detach() > self.existence_threshold).to(pi.dtype)
+        # Applied structure mask (source -> target).
+        osamp = self.order_sampling
+        if is_struct:
+            if osamp == "soft":
+                E = prob
+            elif osamp == "hard_st":
+                E = (edge_hard + prob - prob.detach()) if self.training else edge_hard
+            elif osamp == "hard":
+                E = edge_hard
+            else:                                           # none
+                E = pi_S
         else:
-            G = _relaxed_gate(S_sym, "hc", self.edge_offset)
-        # Separate G_R and G_S compose multiplicatively in structure forwards.
-        # Shared/handoff gates are applied once, never squared.
-        if is_struct and struct_on and not shared and not self.recon_softmax:
-            if not self.recon_selector_on:
-                G_R = off
-            elif self.gate_mode == "hard":
-                G_R = B_draw if self.training else (
-                    pi_R.detach() > self.existence_threshold).to(pi.dtype)
-            else:
-                G_R = _relaxed_gate(S_sym.detach(), "hc", self.edge_offset)
-            G = G * G_R.detach()
-        direction = self.effective_directional_gate() if self.directional_free else None
-        edge_draw = None
-        if is_struct and self.directional_free:
-            # Joint ST sampling, never a hard permutation followed by a gate.
-            # anticausal_detach_direction: the anti-causal pass applies the
-            # same draw but G_S receives no gradient from it (A trains the
-            # order only; G_S is owned by the causal term).
-            dir_used = (direction.detach() if self.orientation == "anticausal"
-                        and self.anticausal_detach_direction else direction)
-            applied_direction = dir_used.T if self.orientation == "anticausal" else dir_used
-            M_soft = None if M_soft is None else M_soft * applied_direction
-            M_hard_app = None if M_hard_app is None else M_hard_app * applied_direction
-            if self.training and osamp == "hard_st":
-                prob = M * dir_used
-                edge_draw, prob = self._sample_pair_edges(prob, noise["edge"])
-                M_soft, M_hard_app = prob, edge_draw
-                if self.orientation == "anticausal":
-                    M_soft, M_hard_app = M_soft.T, M_hard_app.T
-            elif osamp == "none":
-                M_soft = applied_direction
-            if M_soft is not None and M_hard_app is not None:
-                M_mult = M_hard_app + (M_soft - M_soft.detach())
-            else:
-                M_mult = M_soft if M_soft is not None else M_hard_app
-        # Batch-key dropout: constant per-key mask (no gradient to dropped
-        # keys).  Drawn once per forward; diagnostics stay BKD-free.
-        # M_actual: the order as the structural network applies it
-        # (source -> target), G_S existence included when G_S is used.
-        M_act, M_act_hard = self._order_actual(M, M_hard, pi, B_learn, direction, edge_draw)
+            # Recon forwards never train the order or G_S.
+            if osamp == "soft":
+                E = M.detach()
+            elif osamp in ("hard", "oriented"):
+                if osamp == "oriented" and self.training and self.recon_noise_scale is not None:
+                    E = self.order_mask(hard_assignment(
+                        theta + self.recon_noise_scale * noise["gumbel"]))
+                else:
+                    E = M_hard
+            else:                                           # none
+                E = off
+        if self.orientation == "anticausal":
+            E = E.transpose(0, 1)
+
+        # M_actual (diagnostics, graph support, guided BKD).
+        M_act, M_act_hard = self._order_actual(M, M_hard, pi_S, edge_draw)
         self.last_M_actual = M_act.detach()
         self.last_M_actual_hard = M_act_hard.detach()
-        if self.bkd_guide is not None and float(self.bkd_guide_frac) > 0.0:
-            # Guided keep matrix (child <- parent) follows the applied
-            # orientation: anticausal rows regress on successors.
-            m_src = M_act_hard if self.bkd_guide["source"] == "hard" else M_act
-            m_or = m_src.T if self.orientation == "anticausal" else m_src
-            keep = self._bkd_keep_pairs(
-                lambda p: self.bkd_guided_drop(p, m_or), N, query.device)
+
+        # Batch-key dropout: reconstruction forwards only.  The structural
+        # forward realises its own key subset (the edge).
+        keep = None
+        if not is_struct:
+            if self.bkd_guide is not None and float(self.bkd_guide_frac) > 0.0:
+                # Guide follows the combination: soft -> pi_S * M, hard ->
+                # the step's sampled edge.  Child <- parent per orientation.
+                m_src = M_act if self.combine == "soft" else M_act_hard
+                m_or = m_src.T if self.orientation == "anticausal" else m_src
+                keep = self._bkd_keep_pairs(
+                    lambda p: self.bkd_guided_drop(p, m_or), N, query.device)
+            else:
+                keep = self._bkd_keep(N, query.device)
         else:
-            keep = self._bkd_keep(N, query.device)
+            self.last_bkd_keep = None
         keep_2d = None
         if keep is not None:
             keep_2d = keep if keep.dim() == 2 else keep.view(1, N).expand(N, N)
@@ -1093,78 +817,25 @@ class OrderFactorizedSelfAttention(BKDMixin, nn.Module):
         if hard_mask is not None:
             hm = (hard_mask[0] if hard_mask.dim() == 3 else hard_mask).to(query.dtype)
 
-        # 2) Applied weight (child <- parent layout).
-        if self.recon_softmax:
-            # Row softmax of the symmetric score over the AVAILABLE parents:
-            # hard masks (diagonal, hard order, BKD, hard_mask) act as -inf,
-            # the soft order as the log-prior log M (zero gradient at exact
-            # zero priors). G_S multiplies afterwards (no renorm).
-            avail = off
-            if keep_2d is not None:
-                avail = avail * keep_2d.to(avail.dtype)
-            if hm is not None:
-                avail = avail * hm
-            Mt_soft = None if M_soft is None else M_soft.transpose(0, 1)
-            Mt_hard = None if M_hard_app is None else M_hard_app.transpose(0, 1)
-            # Scores are owned by reconstruction: detached in structure forwards.
-            S_w = S_sym.detach() if is_struct else S_sym
-            if self.softmax_prenorm:
-                # Normalize first, then apply the order: W = Mt * softmax(S)
-                # with Mt the stage's order (soft, hard, or hard forward with
-                # soft gradient).  Row mass sum_j Mt_ij p_ij <= 1.
-                W = self._masked_softmax(S_w, avail, None)
-                if Mt_soft is not None and Mt_hard is not None:
-                    W = W * (Mt_hard + Mt_soft - Mt_soft.detach())
-                elif Mt_hard is not None:
-                    W = W * Mt_hard
-                elif Mt_soft is not None:
-                    W = W * Mt_soft
-            elif Mt_soft is not None and Mt_hard is not None:
-                W_soft = self._masked_softmax(S_w, avail, Mt_soft)
-                W_hard = self._masked_softmax(S_w, avail * Mt_hard, None)
-                W = W_hard + W_soft - W_soft.detach()
-            elif Mt_hard is not None:
-                W = self._masked_softmax(S_w, avail * Mt_hard, None)
-            else:
-                W = self._masked_softmax(S_w, avail, Mt_soft)
-            A = G.transpose(0, 1) * W
+        # Applied weight (child <- parent): A = G_R * E^T, masks remove mass.
+        A = G_R.transpose(0, 1) * E.transpose(0, 1)
+        # Posterior (child <- parent): relaxed pi_S * M in training, pi_S *
+        # noiseless M_hard in eval (threshold-at-0.5 DAG extraction).
+        posterior = (pi_S * (M if self.training else M_hard)).transpose(0, 1)
+        # Exclusion graph: the step's edge (eval: thresholded).
+        excl = edge_hard.transpose(0, 1)
+        # L0 of the EDGE existence: gated G_S only (expected open pairs).
+        if self.struct_selector_on and not self.directional_free:
+            pi_l0 = pi_S
         else:
-            # Gated: multiplicative gate x order (masking removes mass).
-            A = (G * M_mult).transpose(0, 1)
-        # Returned posterior (child <- parent).  Train: relaxed pi * M.  Eval:
-        # pi * M_hard with the NOISELESS order, so threshold-at-0.5 DAG
-        # extraction reads the learned DAG (pi * M stays below 0.5 while the
-        # relaxed order is flat, which would report an empty graph).
-        posterior = (pi * (M if self.training else M_hard)).transpose(0, 1)
-        if direction is not None:
-            posterior = posterior * direction.T
-        # Exclusion graph: existence from the threshold (deterministic) or
-        # from the step's Bernoulli draw (stochastic mask, train only; it is
-        # the applied DAG in hard mode).  Eval always thresholds.
-        if self.training and self.exclusion_existence == "sample":
-            B_ex = B_learn
-        else:
-            B_ex = (pi.detach() > self.existence_threshold).to(pi.dtype)
-        excl = (B_ex * M_hard).transpose(0, 1)
-        if direction is not None:
-            excl = (edge_draw.T if edge_draw is not None else
-                    ((direction.detach() > self.existence_threshold) * M_hard).T)
-        # L0 of the EDGE: expected open undirected pairs of G_S (or the
-        # shared G), not masked by the order.  Without G_S there is no
-        # learned existence: zero L0.  G_R is never L0-penalized.
-        pi_l0 = pi if (shared or struct_on) else torch.zeros_like(off)
-        if self.directional_free:
             pi_l0 = torch.zeros_like(off)
         if hm is not None:
             A, posterior, excl, pi_l0 = A * hm, posterior * hm, excl * hm, pi_l0 * hm
-
-        # L0: expected open undirected pairs (structural lambda_l0).
         l0_penalty = torch.triu(pi_l0, diagonal=1).sum()
 
-        self.score_tensor_for_sparsity = excl.detach()      # hard DAG
-        self._last_pi = pi
+        self.score_tensor_for_sparsity = excl.detach()      # hard graph
+        self._last_pi = pi_S
         self._last_M = M
-        # Hard order of THIS step (same noise; eval: noiseless), detached.
         self._last_M_hard = M_hard.detach()
         with torch.no_grad():
             self.last_sinkhorn_err = float(torch.maximum(
@@ -1172,8 +843,6 @@ class OrderFactorizedSelfAttention(BKDMixin, nn.Module):
             r_sorted = torch.sort(self.order_scores.detach()).values
             self.last_score_gap = float((r_sorted[1:] - r_sorted[:-1]).min())
 
-        # 3) Batch-key dropout on the applied weight (no-op for softmax,
-        # already excluded there).
         if keep_2d is not None:
             A = A * keep_2d.to(A.dtype)
         A_b = self.dropout(A.unsqueeze(0).expand(B, N, N))
@@ -1213,8 +882,6 @@ class OrderFactorizedSelfAttention(BKDMixin, nn.Module):
         if self._last_pi is None or self._last_M is None:
             raise RuntimeError("soft_descendant_scores() called before forward().")
         post = (self._last_pi * self._last_M).transpose(0, 1)
-        if self.directional_free:
-            post = post * self.effective_directional_gate().T
         return soft_transitive_closure(post, tnorm=self.exclusion_tnorm, hops=None)
 
     @torch.no_grad()
@@ -1227,8 +894,12 @@ class OrderFactorizedSelfAttention(BKDMixin, nn.Module):
     ) -> Dict[str, torch.Tensor]:
         """Monte Carlo hard DAG samples from the learned distribution.
 
+        Export always uses the DAG form (existence x sampled hard order),
+        independent of ``combine``, so exported graphs are acyclic.
+
         Args:
-            query, key: Projected structural query/key ``(B, N, E)``.
+            query, key: Projected structural query/key ``(B, N, E)``
+                (unused; kept for the shared block interface).
             n_samples: Number of graphs.
             seed: Optional seed of a dedicated generator.
 
@@ -1241,8 +912,7 @@ class OrderFactorizedSelfAttention(BKDMixin, nn.Module):
         if seed is not None:
             gen.manual_seed(int(seed))
         N = self.num_nodes
-        off = 1.0 - torch.eye(N, device=query.device, dtype=query.dtype)
-        pi = self.structural_pi(query, key)
+        pi = self.edge_prob()
         theta = self.theta()
         graphs, orders = [], []
         for _ in range(int(n_samples)):
@@ -1250,11 +920,10 @@ class OrderFactorizedSelfAttention(BKDMixin, nn.Module):
             M_h = self.order_mask(hard_assignment(
                 theta - self.noise_scale * torch.log(-torch.log(u))))
             ub = torch.rand(N, N, generator=gen).to(theta)
-            if self.directional_free:
-                # DAG export: orient by the sampled total order, then thin.
-                graphs.append((ub < self.effective_directional_gate()).to(pi.dtype) * M_h)
-            else:
-                graphs.append(self._mirror_upper((ub < pi).to(pi.dtype)) * M_h)
+            B = (ub < pi).to(pi.dtype)
+            if not self.directional_free:
+                B = self._mirror_upper(B)
+            graphs.append(B * M_h)
             orders.append(M_h)
         graphs = torch.stack(graphs)
         return {
@@ -1312,10 +981,8 @@ class OrderFactorizedSelfAttention(BKDMixin, nn.Module):
             f"{' (learnable)' if self.tau_learnable else ''}, "
             f"stage={self.stage}, order_sampling={self.order_sampling}, "
             f"recon_gate_opt={self.recon_gate_opt}, struct_gate_opt={self.struct_gate_opt}, "
+            f"combine={self.combine}, "
             f"detach_exclusion={self.detach_exclusion}, "
-            f"exclusion_existence={self.exclusion_existence}, "
-            f"shared_selector={self.shared_selector}, "
-            f"struct_init={self.struct_init}, "
             f"gate_mode={self.gate_mode}, "
             f"orientation={self.orientation})"
         )

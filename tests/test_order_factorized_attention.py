@@ -108,6 +108,11 @@ def test_gradients_relaxed_vs_hard():
             break
     out.sum().backward()
     assert m.order_scores.grad is not None and m.order_scores.grad.abs().sum() > 0
+    # Structure (relaxed) forward: G_R is applied detached (regressor-owned).
+    assert q.grad is None or q.grad.abs().sum() == 0
+    # Recon forward: G_R receives the reconstruction gradient.
+    _set_path(m, "none")
+    m(q, k, v)[0].sum().backward()
     assert q.grad is not None and q.grad.abs().sum() > 0
 
     q2, k2, v2 = _qk()
@@ -144,40 +149,6 @@ def test_threshold_changes_exclusion_graph():
     assert graphs[0] == graphs[1] == N * (N - 1) / 2
     with pytest.raises(ValueError):
         _module(order_existence_threshold=1.0)
-
-
-def test_sampled_exclusion_graph():
-    q, k, v = _qk()
-    # G_S on: the edge existence is pi_S; "sample" draws Bernoulli(pi_S).
-    m = _module(order_existence_threshold=0.01, order_exclusion_existence="sample",
-                struct_gate_opt="gated")
-    m.train()
-    graphs = []
-    for s in range(20):
-        m.resample(torch.Generator().manual_seed(s))
-        m(q, k, v)
-        g1 = m.score_tensor_for_sparsity.clone()
-        m(q, k, v)
-        assert torch.equal(g1, m.score_tensor_for_sparsity)   # fixed within a step
-        assert _is_dag(g1.transpose(0, 1) > 0)
-        assert not g1.requires_grad
-        graphs.append(g1)
-    assert any(not torch.equal(graphs[0], g) for g in graphs[1:])  # varies across steps
-    # Hard structure forward: the exclusion graph is the applied DAG.
-    m.set_stage_policy("structure", gate_sampling="hard", order_sampling="hard")
-    m.resample(torch.Generator().manual_seed(3))
-    m(q, k, v)
-    assert torch.all((m.last_applied_A[0] > 0).float() <= m.score_tensor_for_sparsity)
-    # Eval: identical to the threshold rule.
-    m.eval()
-    ref = _module(order_existence_threshold=0.01, struct_gate_opt="gated")
-    ref.eval()
-    with torch.no_grad():
-        m(q, k, v)
-        ref(q, k, v)
-    assert torch.equal(m.score_tensor_for_sparsity, ref.score_tensor_for_sparsity)
-    with pytest.raises(ValueError):
-        _module(order_exclusion_existence="bogus")
 
 
 def test_both_selectors_off_is_order_dag():

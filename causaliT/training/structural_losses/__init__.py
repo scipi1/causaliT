@@ -36,6 +36,7 @@ from causaliT.training.structural_losses.independence import (
     dhsic_residual_loss,
     joint_nd_loss,
     resolve_hsic_objective,
+    resolve_order_loss,
 )
 
 __all__ = [
@@ -52,4 +53,5 @@ __all__ = [
     "dhsic_residual_loss",
     "joint_nd_loss",
     "resolve_hsic_objective",
+    "resolve_order_loss",
 ]

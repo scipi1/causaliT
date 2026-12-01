@@ -686,14 +686,12 @@ class AttentionSelectorLayer(nn.Module):
         order_existence_threshold: float = 0.5,
         order_detach_exclusion: bool = True,
         order_exclusion_tnorm: str = "min",
-        order_exclusion_existence: str = "threshold",
         # Selector options; injected by the forecaster from
-        # adaptive_training.{recon,structure}.gate_opt.
+        # adaptive_training.{recon,structure}.{gate_opt,combine}.
         recon_gate_opt: str = "gated",
         struct_gate_opt: str = "none",
         struct_att_selector_init_logit: float = 2.0,
-        struct_att_selector_init: str = "constant",
-        shared_att_selector: bool = False,
+        struct_combine: str = "hard",
         # Order-guided BKD of the order-factorized block: {enabled,
         # p_selected, p_unselected, start_epoch, anneal_epochs}.
         bkd_order_guided: Optional[dict] = None,
@@ -721,12 +719,10 @@ class AttentionSelectorLayer(nn.Module):
             order_existence_threshold=order_existence_threshold,
             order_detach_exclusion=order_detach_exclusion,
             order_exclusion_tnorm=order_exclusion_tnorm,
-            order_exclusion_existence=order_exclusion_existence,
             recon_gate_opt=recon_gate_opt,
             struct_gate_opt=struct_gate_opt,
             struct_att_selector_init_logit=struct_att_selector_init_logit,
-            struct_att_selector_init=struct_att_selector_init,
-            shared_att_selector=shared_att_selector,
+            struct_combine=struct_combine,
             bkd_order_guided=(None if bkd_order_guided is None
                               else dict(bkd_order_guided)),
             order_sinkhorn_window=order_sinkhorn_window,
@@ -3093,13 +3089,6 @@ class AttentionSelectorLayer(nn.Module):
                             order_sampling=order_sampling)
         return True
 
-    def request_struct_selector_sync(self) -> bool:
-        """Arm the one-off G_S <- G_R copy of the order-factorized block
-        (struct_att_selector_init='recon').  Returns True if a copy is
-        pending, False otherwise (not in use, other init, already synced)."""
-        oa = self.order_attention()
-        return False if oa is None else oa.request_struct_selector_sync()
-
     def set_order_temperature(self, tau=None, noise_scale=None) -> bool:
         """Anneal the order Sinkhorn temperature / Gumbel noise scale.
         Returns False when the selector is not in use."""
@@ -3116,6 +3105,12 @@ class AttentionSelectorLayer(nn.Module):
         if oa is None or oa.bkd_guide is None:
             return None
         return oa.set_bkd_guide_epoch(epoch)
+
+    def set_bkd_guide_start(self, epoch: float) -> bool:
+        """Latch the deferred guided-BKD ramp start (``start_epoch:
+        on_structure``).  False when not in use or already latched."""
+        oa = self.order_attention()
+        return False if oa is None else oa.set_bkd_guide_start(epoch)
 
     def set_recon_noise_scale(self, value=None) -> bool:
         """Gumbel scale of the applied hard order in recon forwards (None =

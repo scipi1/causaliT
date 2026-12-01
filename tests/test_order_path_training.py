@@ -29,17 +29,26 @@ def test_policy_restores_on_error(sampling, training, expected):
     oa.set_stage_policy = lambda stage, **kw: (
         setattr(oa, 'stage', stage), setattr(oa, 'order_sampling', kw['order_sampling']))
     oa.set_bkd_phase_active = lambda active: BKDMixin.set_bkd_phase_active(oa, active)
-    model = SimpleNamespace(order_attention=lambda: oa, modules=lambda: [oa], training=training)
+    oa.policy_state = lambda: (oa.stage, oa.order_sampling, oa.gate_mode)
+    oa.restore_policy = lambda s: [setattr(oa, k, v) for k, v in
+                                   zip(('stage', 'order_sampling', 'gate_mode'), s)]
+    # A second BKD module (e.g. the cross block): toggled off in structural
+    # forwards with its clock restored.  The order block itself is exempt
+    # (it applies BKD in reconstruction forwards only).
+    other = SimpleNamespace(_bkd_phase_active=True, _bkd_step=torch.tensor(4))
+    other.set_bkd_phase_active = lambda active: BKDMixin.set_bkd_phase_active(other, active)
+    model = SimpleNamespace(order_attention=lambda: oa, modules=lambda: [oa, other],
+                            training=training)
     with forward_policy(model, structural=False):
         assert oa.stage == 'recon' and oa.order_sampling == 'none'
-        assert oa._bkd_phase_active
-        oa._bkd_step += 1
-    assert oa._bkd_step == 5
+        assert other._bkd_phase_active
+        other._bkd_step += 1
+    assert other._bkd_step == 5
     with pytest.raises(RuntimeError):
         with forward_policy(model, structural=True, order_sampling=sampling):
             assert oa.order_sampling == expected
-            assert not oa._bkd_phase_active
-            oa._bkd_step += 1
+            assert not other._bkd_phase_active and oa._bkd_phase_active
+            other._bkd_step += 1
             raise RuntimeError('probe')
-    assert oa._bkd_phase_active and oa._bkd_step == 5
+    assert other._bkd_phase_active and other._bkd_step == 5
     assert oa.stage == 'structure' and oa.order_sampling == 'soft'

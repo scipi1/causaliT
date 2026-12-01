@@ -28,7 +28,7 @@ class Probe(nn.Module):
         super().__init__()
         self.order_scores = nn.Parameter(torch.zeros(3))
         self.stage, self.order_sampling = 'recon', 'hard'
-        self.gate_mode, self.struct_gate_mode = 'hard', 'soft'
+        self.gate_mode = 'hard'
         self.model = SimpleNamespace(order_attention=lambda: self)
         self.homogeneous_nodes = True
         self.val_idx = 0
@@ -40,6 +40,12 @@ class Probe(nn.Module):
 
     def set_stage_policy(self, stage, gate_sampling=None, order_sampling=None):
         self.stage, self.order_sampling = stage, order_sampling
+
+    def policy_state(self):
+        return (self.stage, self.order_sampling, self.gate_mode)
+
+    def restore_policy(self, state):
+        self.stage, self.order_sampling, self.gate_mode = state
 
     def forward(self, data_source, data_intermediate):
         assert not self.training and (self.stage, self.order_sampling) == ('structure', 'soft')
@@ -70,7 +76,7 @@ def test_checkpoint_report_hooks():
     from causaliT.training.forecasters.attention_selector_forecaster import AttentionSelectorForecaster
     report = {'completed': True, 'status': 'applied'}
     # Exercise loading with a minimal checkpoint; legacy files leave the flag unset.
-    obj = SimpleNamespace()
+    obj = SimpleNamespace(_split_tau_group_state=lambda ckpt: None)
     AttentionSelectorForecaster.on_load_checkpoint(obj, {'order_initialization': report})
     assert obj._order_initialization_report == report
     AttentionSelectorForecaster.on_load_checkpoint(obj, {})

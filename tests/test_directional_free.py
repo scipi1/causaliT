@@ -47,8 +47,10 @@ def test_transition_endpoints_and_gradient_scaling():
     torch.testing.assert_close(m.effective_directional_gate(), m.directional_gate())
 
 
-@pytest.mark.parametrize('recon', ['none', 'gated', 'softmax', 'softmax_prenorm'])
+@pytest.mark.parametrize('recon', ['none', 'gated'])
 def test_joint_forward_and_gradients(recon):
+    """D is the edge probability pi_S of the shared combination; with
+    combine=hard the sampled edge is a DAG (no 2-cycles)."""
     m = make(recon).train()
     m.set_stage_policy('structure', gate_sampling='hard', order_sampling='hard_st')
     m.resample(torch.Generator().manual_seed(7))
@@ -56,27 +58,13 @@ def test_joint_forward_and_gradients(recon):
     out, _, aux = m(q, k, v)
     a = m.last_applied_A[0]
     assert torch.all(a.diag() == 0)
-    assert torch.all(a * a.T == 0)
+    assert torch.all((a.detach() > 0) & (a.detach().T > 0) == False)
     assert aux['l0_penalty'] == 0
-    torch.testing.assert_close(m._last_pi, 1 - torch.eye(4))
+    torch.testing.assert_close(m._last_pi, m.directional_gate())
     out.square().sum().backward()
     for p in (m.struct_gate_logits, m.order_scores, m.order_log_tau):
         assert p.grad is not None and torch.isfinite(p.grad).all()
         assert p.grad.abs().sum() > 0
-
-
-def test_sampler_probabilities_and_reuse():
-    prob = torch.tensor([[0., .2], [.3, 0.]])
-    draws = [make()._sample_pair_edges(prob, torch.full_like(prob, u))[0]
-             for u in (.1, .35, .9)]
-    assert [d.sum().item() for d in draws] == [1, 1, 0]
-    assert draws[0][0, 1] == 1 and draws[1][1, 0] == 1
-    m = make().train()
-    m.set_stage_policy('structure', order_sampling='hard_st')
-    m.resample(torch.Generator().manual_seed(4))
-    x = inputs()
-    first = m(*x)[0]
-    torch.testing.assert_close(first, m(*x)[0], rtol=0, atol=0)
 
 
 def test_reconstruction_independent_of_direction():
@@ -93,20 +81,13 @@ def test_reconstruction_independent_of_direction():
                                allow_unused=True)[0] is None
 
 
-def test_checkpoint_and_rejected_shared_mode():
-    m = make()
-    restored = make()
-    restored.load_state_dict(m.state_dict(), strict=True)
-    with pytest.raises(ValueError, match='independent'):
-        OrderFactorizedSelfAttention(num_nodes=4, struct_gate_opt='directional_free',
-                                     shared_att_selector=True)
-
-
 def test_eval_hard_order_and_anticausal_sample():
     m = make().eval()
     m.set_stage_policy('structure', order_sampling='hard')
     m(*inputs())
-    expected = (m.deterministic_order_mask() * m.directional_gate()).T
+    # Eval edge: thresholded D x noiseless hard order (G_R off).
+    D = m.directional_gate()
+    expected = (m.deterministic_order_mask() * (D > m.existence_threshold).float()).T
     torch.testing.assert_close(m.last_applied_A[0], expected)
     m.train()
     m.set_stage_policy('structure', order_sampling='hard_st')

@@ -145,16 +145,16 @@ def test_controller_unmanaged_without_phase_keys(work_dir):
     assert mod.att.bkd.p_init == pytest.approx(0.1)
 
 
-def test_controller_structure_opt_in(work_dir):
-    ctrl = _make_controller(
-        work_dir,
-        recon_cfg={"batch_key_dropout": 0.6},
-        struct_cfg={"batch_key_dropout": 0.3},
-    )
+def test_controller_structure_bkd_rejected(work_dir):
+    """BKD is reconstruction-only: a structure-block BKD key is rejected and
+    the structure phase always runs without BKD."""
+    with pytest.raises(ValueError, match="reconstruction forwards only"):
+        _make_controller(work_dir, recon_cfg={"batch_key_dropout": 0.6},
+                         struct_cfg={"batch_key_dropout": 0.3})
+    ctrl = _make_controller(work_dir, recon_cfg={"batch_key_dropout": 0.6})
     mod = _DummyModule()
     ctrl._apply_bkd_cfg(mod, "structure")
-    assert mod.att.bkd._phase_active is True
-    assert mod.att.bkd.p_init == pytest.approx(0.3)
+    assert mod.att.bkd._phase_active is False
 
 
 def test_final_reconstruct_inherits_reconstruct_bkd(work_dir):

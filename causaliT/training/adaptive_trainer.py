@@ -27,9 +27,13 @@ This module implements an **adaptive, in-memory** alternative:
     * **structure** - train ``_structural_params`` only (reconstruction frozen).
       Keeps learning structure against a *frozen, currently-good* predictor.  As
       structure drifts, the frozen predictor goes stale and the reconstruction
-      monitor rises.  Stops when the monitor exceeds its STRUCTURE-PHASE-ENTRY
-      value by a configurable fraction (default 20%) sustained for
-      ``drop_patience`` validation epochs (``struct_recon_drift``);
+      monitor rises.  Stops when the drift probe (reconstruction MSE under the
+      structure-phase forward, measured on the model handed over by the
+      previous phase) exceeds its STRUCTURE-PHASE-ENTRY value by a
+      configurable fraction (default 20%) sustained for ``drop_patience``
+      validation epochs (``struct_recon_drift``); OR, when ``hsic_drop_pct``
+      is set, when the structural objective itself rises that fraction over
+      its entry value (``struct_hsic_drift``);
       OR when the structural signal itself (``val_hsic``) stops improving for
       ``hsic_patience`` validation epochs (an early switch that frees budget for
       an earlier reconstruction update instead of wasting epochs on a stalled
@@ -182,8 +186,15 @@ Example ``config['adaptive_training']`` block::
         max_epochs: 200                # per-phase safety cap
         lambda_hsic_cross: 0.1
         lambda_hsic_self: 0.0
-        drop_pct: 0.20                 # switch when monitor rises 20% over its phase-entry value
+        drop_pct: 0.20                 # switch when the drift probe rises 20% over its phase-entry value
         drop_patience: 5
+        probe_mode: structure          # drift probe forward: structure (sees order changes) | relaxed
+        probe_split: train             # drift probe data: train | val (works without cross-fitting)
+        probe_max_batches: null        # cap probe batches (null = whole split)
+        hsic_drop_pct: null            # switch when hsic_monitor rises this fraction over its
+                                       # value at phase entry (null = disabled)
+        hsic_drop_patience: 5          # consecutive epochs (defaults to drop_patience)
+        drift_min_epochs: 0            # floor for BOTH damage exits (recon + HSIC drift)
         hsic_monitor: val_hsic         # structural signal watched for a plateau
         hsic_patience: 0               # switch after N val epochs w/o HSIC improvement
                                        # (0 = disabled; no behaviour change)
@@ -501,6 +512,31 @@ class PhaseController(Callback):
         self.struct_hsic_min_delta: float = float(
             self.struct_cfg.get("hsic_min_delta", 1e-4)
         )
+        # Reconstruction drift probe of the structure phase:
+        #   probe_mode:   forward the probe measures.  "structure" (default) =
+        #                 the structure-phase forward (sees order changes);
+        #                 "relaxed" = legacy soft-order probe.
+        #   probe_split:  "train" (default) or "val" - deterministic loader the
+        #                 probe runs on; independent of cross-fitting.
+        #   probe_max_batches: cap on probe batches (None = whole split).
+        self.struct_probe_mode: str = str(self.struct_cfg.get("probe_mode", "structure"))
+        if self.struct_probe_mode not in ("structure", "relaxed"):
+            raise ValueError("structure.probe_mode must be 'structure' or 'relaxed', "
+                             f"got {self.struct_probe_mode!r}.")
+        self.struct_probe_split: str = str(self.struct_cfg.get("probe_split", "train"))
+        if self.struct_probe_split not in ("train", "val"):
+            raise ValueError("structure.probe_split must be 'train' or 'val', "
+                             f"got {self.struct_probe_split!r}.")
+        _pmb = self.struct_cfg.get("probe_max_batches", None)
+        self.struct_probe_max_batches: Optional[int] = None if _pmb is None else int(_pmb)
+        # HSIC-degradation exit: leave when the structural objective rises
+        # more than hsic_drop_pct over its value at structure-phase entry for
+        # hsic_drop_patience epochs (null = disabled).  Same additive,
+        # sign-safe form as the reconstruction drift.
+        _hdp = self.struct_cfg.get("hsic_drop_pct", None)
+        self.struct_hsic_drop_pct: Optional[float] = None if _hdp is None else float(_hdp)
+        self.struct_hsic_drop_patience: int = int(
+            self.struct_cfg.get("hsic_drop_patience", self.struct_cfg.get("drop_patience", 5)))
         # Shared floor (legacy) and per-trigger overrides.  ``drift_min_epochs``
         # gates the reconstruction-drift exit, ``hsic_min_epochs`` gates the
         # HSIC-plateau exit; both fall back to ``min_epochs``.  The
@@ -723,6 +759,9 @@ class PhaseController(Callback):
         self._phase_entry_monitor: Optional[float] = None
         self._plateau_counter: int = 0   # consecutive no-improve epochs (recon)
         self._drop_counter: int = 0      # consecutive over-threshold epochs (struct)
+        # HSIC-degradation exit: entry value and consecutive over-threshold count.
+        self._hsic_entry: Optional[float] = None
+        self._hsic_drop_counter: int = 0
         self._hsic_best: float = float("inf")   # best (lowest) HSIC this struct phase
         self._hsic_plateau_counter: int = 0     # consecutive no-improve epochs (HSIC)
         self._cycle_count: int = 0       # completed structure phases
@@ -821,10 +860,19 @@ class PhaseController(Callback):
         # order_sampling, oriented}, structure.{gate_opt, gate_sampling,
         # order_sampling}; recon sampling keys overridable per recon phase.
         self._stage_policy = parse_stage_policy(ad)
-        _guided = (config.get("model", {}).get("kwargs", {}) or {}).get("bkd_order_guided")
-        if _guided and dict(_guided).get("enabled", False):
-            raise ValueError("model.kwargs.bkd_order_guided is supported by the standard "
-                             "trainer only (adaptive phases rewrite the BKD schedule).")
+        # BKD drops keys of the REGRESSOR only: the structural forward
+        # realises its own key subset (the edge).  BKD keys are rejected in
+        # the structure block and in the structure-phase ladder.
+        for _k in ("batch_key_dropout", "batch_key_dropout_min_keys"):
+            if _k in self.struct_cfg:
+                raise ValueError(
+                    f"adaptive_training.structure.{_k}: BKD applies to "
+                    "reconstruction forwards only; remove it from the structure block.")
+        if (self._bkd_ladder is not None or self._bkd_min_keys_ladder is not None) \
+                and "structure" in self._bkd_ladder_phases:
+            self._bkd_ladder_phases.discard("structure")
+            logger.info("[adaptive] BKD ladder: 'structure' dropped from "
+                        "bkd_ladder_phases (BKD is reconstruction-only).")
         for _old in ("reconstruct_gate", "dense_gate_mode"):
             if _old in ad:
                 raise ValueError(
@@ -888,12 +936,13 @@ class PhaseController(Callback):
         ``batch_key_dropout``).
 
         Semantics:
-          * reconstruct / final_reconstruct: if the (merged) phase block sets
-            ``batch_key_dropout``, configure the schedule (``*_final`` /
-            ``*_annealing_batches`` optional) and ACTIVATE BKD; otherwise
-            deactivate it.
-          * structure: activate only if the structure block explicitly sets
-            ``batch_key_dropout`` (off by default).
+          * warmup / reconstruct / joint / final_reconstruct: if the (merged)
+            phase block sets ``batch_key_dropout``, configure the schedule
+            (``*_final`` / ``*_annealing_batches`` optional) and ACTIVATE BKD;
+            otherwise deactivate it.  In joint it acts on the reconstruction
+            forward only (the order-factorized block never applies BKD in
+            structural forwards).
+          * structure: always off (rejected in the structure block).
 
         The annealing step counter is never reset, so p follows the GLOBAL
         training progress even though dropout is applied only in the active
@@ -931,7 +980,7 @@ class PhaseController(Callback):
         # An explicit ``batch_key_dropout: null`` means BKD off (same as absent).
         if cfg.get("batch_key_dropout", None) is None and "batch_key_dropout_min_keys" in cfg:
             cfg = {**cfg, "batch_key_dropout": 1.0}
-        active = cfg.get("batch_key_dropout", None) is not None
+        active = phase != "structure" and cfg.get("batch_key_dropout", None) is not None
 
         # Optional per-phase sampling overrides (min-keys floor / mode).
         samp_kw = {}
@@ -1041,7 +1090,9 @@ class PhaseController(Callback):
     def _apply_recon_forward_cfg(self, pl_module: pl.LightningModule, phase: str) -> None:
         """Order-factorized selector stage policy for ``phase`` (no-op otherwise).
 
-        structure: ``structure.{gate,order}_sampling``.
+        structure / joint: ``structure.order_sampling`` (G_S is sampled
+        inside the edge per ``structure.combine``); G_R keeps the recon
+        ``gate_sampling`` (same regressor in both stages).
         warmup / reconstruct / final_reconstruct: the phase's effective
         ``recon.{gate,order}_sampling`` (``oriented`` also sets the recon
         Gumbel scale and the per-step orientation draw).
@@ -1050,19 +1101,11 @@ class PhaseController(Callback):
         if model is None or not callable(getattr(model, "set_stage_policy", None)):
             return
         pol = self._stage_policy
-        # joint uses the structure policy: G_S and the order are trained, and
-        # the structure-stage value weights compose G_R, G_S and the order.
         if phase in ("structure", "joint"):
-            sp = pol["structure"]
-            gates, osamp = sp["gate_sampling"], sp["order_sampling"]
+            gates = pol["recon"]["gate_sampling"]
+            osamp = pol["structure"]["order_sampling"]
             ok = model.set_stage_policy("structure", gate_sampling=gates,
                                         order_sampling=osamp)
-            # One-off G_S <- G_R copy (struct_att_selector_init='recon'),
-            # applied at the next forward; no-op once synced.
-            if callable(getattr(model, "request_struct_selector_sync", None)) \
-                    and model.request_struct_selector_sync():
-                logger.info("[adaptive] structural selector G_S initialised "
-                            "from G_R at the next forward.")
             oriented = False
             if callable(getattr(model, "set_recon_noise_scale", None)):
                 model.set_recon_noise_scale(None)
@@ -1085,15 +1128,6 @@ class PhaseController(Callback):
                           on_step=False, on_epoch=True)
             pl_module.log("policy/order_sampling_" + osamp, 1.0,
                           on_step=False, on_epoch=True)
-            if (phase in ("structure", "joint") and self._bkd_managed
-                    and not getattr(pl_module, "hsic_bkd_exclude_dropped", True)):
-                bkd_on = any(getattr(m, "_bkd_phase_active", False)
-                             and getattr(m, "_bkd_p0", None) for m in pl_module.modules())
-                if bkd_on:
-                    logger.warning(
-                        "[adaptive] BKD active in a structure phase with "
-                        "hsic_bkd_exclude_dropped=false: dropped keys make their "
-                        "HSIC pairs trivially independent.")
 
     def _dense_gate_expected(self, phase: str) -> Tuple[bool, bool]:
         """Expected ``(train_dense, eval_dense)`` gate flags for a phase.
@@ -1630,10 +1664,6 @@ class PhaseController(Callback):
         and the entry counters, whose effect is already in the checkpoint.
         """
         struct_params, recon_params = self._resolve_param_groups(pl_module)
-        # "Both" parameter class (shared_att_selector): the shared G stays
-        # trainable in EVERY phase; which optimizer steps it (recon and/or
-        # structural) was decided at group construction by the toggles.
-        shared_params = list(getattr(pl_module, "_shared_selector_params", []))
 
         # 1. Split selection FIRST: with cross-fitting the phase must not
         # start before the datamodule points at the correct subset.  The
@@ -1649,6 +1679,8 @@ class PhaseController(Callback):
         self._phase_entry_monitor: Optional[float] = None
         self._plateau_counter = 0
         self._drop_counter = 0
+        self._hsic_entry = None
+        self._hsic_drop_counter = 0
         self._hsic_best = float("inf")
         self._hsic_plateau_counter = 0
         self._hsic_phase_best_gate = float("inf")
@@ -1696,16 +1728,20 @@ class PhaseController(Callback):
             raise ValueError(f"Unknown phase {phase!r}")
 
         # Trainability: structure params train in structure / joint, recon
-        # params in every reconstruction phase and in joint.  The shared
-        # selector ("both" class) is trainable in every phase.
+        # params in every reconstruction phase and in joint.  The G_S logits
+        # follow the phase's ``train_struct_gate`` (default true), so G_S can
+        # stay frozen at its init in joint and start training later.
         train_struct = phase in ("structure", "joint")
         train_recon = phase in ("warmup", "reconstruct", "final_reconstruct", "joint")
+        gate_ids = self._struct_gate_ids(pl_module)
+        train_gate = train_struct and self._train_struct_gate(phase)
         for p in struct_params:
-            p.requires_grad_(train_struct)
+            p.requires_grad_(train_gate if id(p) in gate_ids else train_struct)
         for p in recon_params:
             p.requires_grad_(train_recon)
-        for p in shared_params:
-            p.requires_grad_(True)
+        if gate_ids and train_struct:
+            pl_module.log("struct_gate_trainable", float(train_gate),
+                          on_step=False, on_epoch=True)
 
         # Structural gradient order (first order 'hsic' / DARTS
         # 'hsic_unrolled'): set BEFORE the joint loader so its guard sees the
@@ -1727,6 +1763,12 @@ class PhaseController(Callback):
         if train_struct and not resume:
             self._latch_order_tau_start(trainer.current_epoch)
             self._struct_entry_count += 1
+        if phase == "structure" and not resume:
+            # Deferred guided-BKD ramp (start_epoch: on_structure): Phase 3.
+            latch = getattr(getattr(pl_module, "model", None), "set_bkd_guide_start", None)
+            if callable(latch) and latch(float(trainer.current_epoch)):
+                logger.info("[adaptive] guided BKD ramp latched at epoch %d.",
+                            trainer.current_epoch)
             if phase == "structure":
                 self._struct_phase_count += 1
         self._apply_descendant_mask_cfg(pl_module, phase_cfg)
@@ -1812,10 +1854,11 @@ class PhaseController(Callback):
                     pl_module, loader, init_cfg, self.out_dir / "order_initialization.json")
                 logger.info("[adaptive] HSIC order initialization: %s", report["status"])
 
-        # 4. Structure drift baseline: relaxed-gate reconstruction on the same
-        # split the structure phase optimizes, measured BEFORE any structural
-        # update of this phase.  No backward, so the stage freeze settings are
-        # already safe to keep.
+        # 4. Structure drift baselines, taken on the model the previous phase
+        # handed over, BEFORE any structural update of this phase:
+        #   * reconstruction: the drift probe (probe_mode forward);
+        #   * structural objective: the last epoch value of hsic_monitor.
+        # No backward, so the stage freeze settings are already safe to keep.
         if phase == "structure":
             baseline = self._measure_structure_monitor(pl_module)
             if baseline is not None:
@@ -1824,6 +1867,10 @@ class PhaseController(Callback):
                     "adaptive_phase_entry_monitor", float(baseline),
                     on_step=False, on_epoch=True,
                 )
+            metrics_prev = getattr(trainer, "callback_metrics", None) or {}
+            hsic_prev = metrics_prev.get(self.struct_hsic_monitor)
+            if hsic_prev is not None and np.isfinite(float(hsic_prev)):
+                self._hsic_entry = float(hsic_prev)
 
         # 4b. Null distribution of the structural objective (permutation null:
         # "residuals independent of the sources"), estimated by Monte Carlo
@@ -1848,6 +1895,22 @@ class PhaseController(Callback):
                     seed=self.null_est_seed,
                     mask_consistent=self.null_est_mask_consistent,
                 )
+
+    @staticmethod
+    def _struct_gate_ids(pl_module: pl.LightningModule) -> set:
+        """ids of the G_S logits (``struct_gate_logits``); empty without G_S."""
+        model = getattr(pl_module, "model", None)
+        get = getattr(model, "order_attention", None)
+        oa = get() if callable(get) else None
+        p = getattr(oa, "struct_gate_logits", None) if oa is not None else None
+        return {id(p)} if isinstance(p, torch.nn.Parameter) else set()
+
+    def _train_struct_gate(self, phase: str) -> bool:
+        """Per-phase ``train_struct_gate`` of the joint / structure block
+        (default true): False keeps G_S frozen at its current value."""
+        if phase not in ("joint", "structure"):
+            return False
+        return bool(self._phase_cfg(phase).get("train_struct_gate", True))
 
     # Phases whose block may carry ``structural_grad`` (the only phases that
     # train the structure; ``alternate`` uses the ``structure`` block).
@@ -2045,37 +2108,54 @@ class PhaseController(Callback):
         """
         if self.dm is None:
             return None
-        eval_loader = getattr(self.dm, "hsic_cross_fit_eval_dataloader", None)
-        if callable(eval_loader):
-            loader = eval_loader("b")
-            if loader is not None:
-                return loader
-        train_ds = getattr(self.dm, "train_ds", None)
-        if train_ds is None:
+        if self.struct_probe_split == "val":
+            ds = getattr(self.dm, "val_ds", None)
+        else:
+            eval_loader = getattr(self.dm, "hsic_cross_fit_eval_dataloader", None)
+            if callable(eval_loader):
+                loader = eval_loader("b")
+                if loader is not None:
+                    return self._cap_loader(loader)
+            ds = getattr(self.dm, "train_ds", None)
+        if ds is None:
             return None
-        return DataLoader(
-            train_ds,
+        return self._cap_loader(DataLoader(
+            ds,
             batch_size=getattr(self.dm, "batch_size", 1024),
-            num_workers=getattr(self.dm, "num_workers", 0),
-            persistent_workers=getattr(self.dm, "persistent_workers", False),
+            num_workers=0,     # probe-only, in-memory dataset
             shuffle=False,
-        )
+        ))
+
+    def _cap_loader(self, loader):
+        """First ``probe_max_batches`` batches of ``loader`` (no cap = all)."""
+        n = self.struct_probe_max_batches
+        if n is None:
+            return loader
+        from itertools import islice
+        return list(islice(iter(loader), n))
 
     def _measure_structure_monitor(self, pl_module: pl.LightningModule) -> Optional[float]:
-        """Relaxed-gate reconstruction MSE on the structure-optimization split.
+        """Reconstruction MSE of the structure-phase drift probe.
 
-        Returns None when the probe cannot run (no datamodule, or the
-        forecaster predates ``reconstruction_mse``); callers then fall back to
-        the global validation monitor.
+        Measured under ``probe_mode`` (default: the structure-phase forward,
+        which sees order/gate changes) on the deterministic ``probe_split``
+        loader.  Returns None only when the module has no
+        ``reconstruction_mse`` (unit-test fakes); a module that HAS the probe
+        but no loader is a configuration error and raises.
         """
         measure = getattr(pl_module, "reconstruction_mse", None)
         if not callable(measure):
             return None
         loader = self._structure_monitor_loader()
         if loader is None:
-            return None
-        value = float(measure(loader, gate_mode="relaxed"))
-        return value if np.isfinite(value) else None
+            raise RuntimeError(
+                "[adaptive] structure drift probe has no data loader: the "
+                "controller needs the datamodule (probe_split="
+                f"{self.struct_probe_split!r}).")
+        value = float(measure(loader, gate_mode=self.struct_probe_mode))
+        if not np.isfinite(value):
+            raise RuntimeError(f"[adaptive] structure drift probe returned {value}.")
+        return value
 
     def _verify_phase_contract(
         self,
@@ -2115,13 +2195,16 @@ class PhaseController(Callback):
                     "recompute them on split changes."
                 )
 
-        # 2. Parameter-group trainability matches the phase.  The "both"
-        # class (shared_att_selector) is exempt: it is trainable in every
-        # phase by design.
-        shared_ids = {id(p) for p in getattr(pl_module, "_shared_selector_params", [])}
-        struct_check = [p for p in struct_params if id(p) not in shared_ids]
-        recon_check = [p for p in recon_params if id(p) not in shared_ids]
+        # 2. Parameter-group trainability matches the phase (G_S logits per
+        # ``train_struct_gate``).
+        gate_ids = self._struct_gate_ids(pl_module)
         want_struct = phase in ("structure", "joint")
+        want_gate = want_struct and self._train_struct_gate(phase)
+        struct_check = [p for p in struct_params if id(p) not in gate_ids]
+        recon_check = recon_params
+        if any(p.requires_grad != want_gate for p in struct_params if id(p) in gate_ids):
+            raise RuntimeError(
+                f"[adaptive] G_S trainability mismatch at '{phase}' entry.")
         want_recon = phase in ("warmup", "reconstruct", "final_reconstruct", "joint")
         if any(p.requires_grad != want_struct for p in struct_check):
             raise RuntimeError(
@@ -2156,12 +2239,12 @@ class PhaseController(Callback):
 
         # 5. Structure drift baseline exists when the probe is available
         # (fresh entries only: on resume it is restored from the checkpoint).
-        if (phase == "structure" and not resume and self.dm is not None
+        if (phase == "structure" and not resume
                 and hasattr(pl_module, "reconstruction_mse")):
             if self._phase_entry_monitor is None or not np.isfinite(self._phase_entry_monitor):
                 raise RuntimeError(
-                    "[adaptive] structure phase requires a finite relaxed-gate "
-                    "reconstruction baseline before training starts."
+                    "[adaptive] structure phase requires a finite "
+                    "reconstruction-drift baseline before training starts."
                 )
 
 
@@ -2173,6 +2256,7 @@ class PhaseController(Callback):
     _STATE_KEYS = (
         "current_phase", "_phase_start_epoch", "_phase_best", "_phase_entry_monitor",
         "_plateau_counter", "_drop_counter", "_hsic_best", "_hsic_plateau_counter",
+        "_hsic_entry", "_hsic_drop_counter",
         "_cycle_count", "_phase_index", "_struct_phase_count", "_l0_base",
         "_l0_active", "_kappa_base", "_kappa_active", "_hsic_run_best",
         "_hsic_stall_cycles", "_hsic_phase_best_gate", "_active_split_key",
@@ -2533,19 +2617,19 @@ class PhaseController(Callback):
 
         # ---------- Structure phase: drift / HSIC plateau / budget ----------
         elif self.current_phase == "structure":
-            # Reconstruction-drift probe.  Preferred measurement: relaxed-gate
-            # reconstruction MSE on the SAME split the structure phase
-            # optimizes (fold B under HSIC cross-fitting), anchored to the
-            # pre-update baseline measured at phase entry.  Fallback (unit
-            # tests / no datamodule): the global validation monitor with a
-            # lazy first-validation anchor.  The additive form is sign-safe
-            # (correct for negative metrics such as NLL; identical to the
-            # multiplicative form for positive ones such as MSE/MAE).
+            # Reconstruction-drift probe: reconstruction MSE under
+            # ``probe_mode`` (default: the structure-phase forward, which sees
+            # order changes) on the deterministic ``probe_split`` loader,
+            # anchored to the baseline measured at phase entry, i.e. on the
+            # model the previous phase handed over, BEFORE any structural
+            # update.  Fallback (unit-test fakes without the probe): the
+            # global validation monitor with a lazy first-epoch anchor.  The
+            # additive form is sign-safe (negative metrics such as NLL).
             probe = self._measure_structure_monitor(pl_module)
             if probe is not None:
                 current = probe
                 pl_module.log(
-                    "adaptive/struct_recon_mse_relaxed", float(current),
+                    f"adaptive/struct_recon_mse_{self.struct_probe_mode}", float(current),
                     on_step=False, on_epoch=True,
                 )
             if self._phase_entry_monitor is None:
@@ -2585,6 +2669,30 @@ class PhaseController(Callback):
                 on_step=False, on_epoch=True,
             )
 
+            # HSIC-degradation tracking: the structural objective itself got
+            # WORSE than at phase entry (e.g. the order is being pushed away
+            # from what the previous phase learned).  Anchor = the monitor's
+            # last value before the switch (lazy: first structure epoch when
+            # unavailable).  Disabled when hsic_drop_pct is None.
+            if self.struct_hsic_drop_pct is not None and hsic_val is not None:
+                hsic_current = float(hsic_val)
+                if np.isfinite(hsic_current):
+                    if self._hsic_entry is None or not np.isfinite(self._hsic_entry):
+                        self._hsic_entry = hsic_current
+                    rise = hsic_current - self._hsic_entry
+                    if rise > self.struct_hsic_drop_pct * abs(self._hsic_entry):
+                        self._hsic_drop_counter += 1
+                    else:
+                        self._hsic_drop_counter = 0
+                pl_module.log("adaptive_hsic_entry", float(self._hsic_entry),
+                              on_step=False, on_epoch=True)
+                pl_module.log("adaptive_hsic_drop", float(self._hsic_drop_counter),
+                              on_step=False, on_epoch=True)
+            hsic_degraded = (
+                self.struct_hsic_drop_pct is not None
+                and self._hsic_drop_counter >= self.struct_hsic_drop_patience
+            )
+
             # HSIC-progress gates: track the phase-best HSIC whenever the
             # metric is available (the gates' progress signal), INDEPENDENT of
             # the plateau early-exit counters (which are disabled at
@@ -2618,15 +2726,20 @@ class PhaseController(Callback):
                 self._drop_counter >= self.drop_patience and drift_min_reached
             )
             hsic_plateaued = hsic_counter_ready and hsic_min_reached
+            # The HSIC-degradation exit shares the drift floor (both are
+            # "this phase is doing damage" exits).
+            hsic_degraded = hsic_degraded and drift_min_reached
             budget_hit = phase_epochs >= self.struct_max_epochs
 
 
-            if dropped or hsic_plateaued or budget_hit:
+            if dropped or hsic_degraded or hsic_plateaued or budget_hit:
                 # Reason precedence: a stale predictor (recon drift) first,
-                # then a stalled structural signal (HSIC plateau), then the
-                # safety cap.
+                # then a WORSENING structural objective, then a stalled one
+                # (HSIC plateau), then the safety cap.
                 if dropped:
                     reason = "struct_recon_drift"
+                elif hsic_degraded:
+                    reason = "struct_hsic_drift"
                 elif hsic_plateaued:
                     reason = "struct_hsic_plateau"
                 else:
@@ -3034,7 +3147,10 @@ def adaptive_trainer(
     # --- Phase controller ---
     controller = PhaseController(
         config=config, data_dir=data_dir, save_dir=save_dir, cluster=cluster,
-        dm=dm if stage_splits is not None else None,
+        # Always pass the datamodule: the structure drift probe needs a
+        # loader even without cross-fitting (cross_fitting is derived from
+        # stage_splits, so the split-swap logic stays off in that case).
+        dm=dm,
         stage_splits=stage_splits,
         val_local_idx=val_local_idx,
         test_idx=test_idx,
@@ -3053,7 +3169,12 @@ def adaptive_trainer(
                   f"recon patience {controller.joint_recon_patience}")
         print(f"  monitor            : {controller.monitor}")
         print(f"  structure trigger  : +{controller.drop_pct:.0%} for "
-              f"{controller.drop_patience} epochs (cap {controller.struct_max_epochs})")
+              f"{controller.drop_patience} epochs (cap {controller.struct_max_epochs}); "
+              f"probe {controller.struct_probe_mode} on {controller.struct_probe_split}")
+        if controller.struct_hsic_drop_pct is not None:
+            print(f"  structure HSIC drift: {controller.struct_hsic_monitor} "
+                  f"+{controller.struct_hsic_drop_pct:.0%} for "
+                  f"{controller.struct_hsic_drop_patience} epochs")
         print(f"  structure floors   : drift_min_epochs {controller.struct_drift_min_epochs}, "
               f"hsic_min_epochs {controller.struct_hsic_min_epochs} "
               f"(per-trigger early-exit floors)")

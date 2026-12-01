@@ -52,7 +52,7 @@ def initialize_order_from_hsic(forecaster, loader, config, report_path):
                        num_workers=0, collate_fn=loader.collate_fn,
                        generator=torch.Generator().manual_seed(0))
     modes = [(m, m.training) for m in forecaster.modules()]
-    old_mode = (oa.stage, oa.order_sampling, oa.gate_mode, oa.struct_gate_mode)
+    old_mode = oa.policy_state()
     device = oa.order_scores.device
     rows, mse, pred_var, target_var = [], [], [], []
     sizes = []
@@ -84,7 +84,7 @@ def initialize_order_from_hsic(forecaster, loader, config, report_path):
                 target_var.append(target.var(0, unbiased=False).cpu())
                 sizes.append(len(s))
     finally:
-        oa.stage, oa.order_sampling, oa.gate_mode, oa.struct_gate_mode = old_mode
+        oa.restore_policy(old_mode)
         for module, training in modes:
             module.training = training
     if not rows:

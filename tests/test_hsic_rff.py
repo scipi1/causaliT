@@ -1,5 +1,6 @@
 """Global (aggregated) RFF-HSIC and its minibatch surrogate gradient."""
 
+import pytest
 import torch
 
 from causaliT.training.forecaster_utils.minibatch_aggregation import (
@@ -11,8 +12,17 @@ from causaliT.utils.hsic_rff import (
 )
 from causaliT.utils.hsic_utils import hsic
 
-torch.set_default_dtype(torch.float64)
 N, n = 4, 400
+
+
+@pytest.fixture(autouse=True)
+def _float64():
+    """float64 for this module only (a module-level set_default_dtype leaked
+    into every later test of the session)."""
+    old = torch.get_default_dtype()
+    torch.set_default_dtype(torch.float64)
+    yield
+    torch.set_default_dtype(old)
 
 
 def _data(seed=0):

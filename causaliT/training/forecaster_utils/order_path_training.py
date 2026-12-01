@@ -5,35 +5,35 @@ import torch
 
 
 @contextmanager
-def forward_policy(model, structural, order_sampling='soft', gate_sampling='hard'):
-    """Switch order/BKD policy temporarily, retaining this forward's caches.
+def forward_policy(model, structural, order_sampling='soft'):
+    """Switch the stage policy temporarily, retaining this forward's caches.
 
-    ``gate_sampling`` ("hard" = straight-through Bernoulli, "soft" =
-    Hard-Concrete sample) is applied to the gate of the selected stage.
+    The order-factorized block applies BKD in reconstruction forwards only,
+    so no BKD toggling is needed for it; other BKD modules of the model
+    (e.g. the cross block) are disabled in structural forwards and their
+    annealing clock is restored afterwards.  The G_R sampling mode is left
+    unchanged (G_R is the same regressor in both stages).
     """
     if order_sampling not in ('soft', 'hard_st'):
         raise ValueError('Separate structure forward supports soft or hard_st.')
-    if gate_sampling not in ('hard', 'soft'):
-        raise ValueError(f'gate_sampling must be hard or soft, got {gate_sampling!r}.')
     oa = model.order_attention()
-    policy = (oa.stage, oa.gate_mode, oa.struct_gate_mode, oa.order_sampling)
-    modules = [m for m in model.modules() if hasattr(m, 'set_bkd_phase_active')]
+    policy = oa.policy_state()
+    modules = [m for m in model.modules()
+               if hasattr(m, 'set_bkd_phase_active') and m is not oa]
     states = [(m, getattr(m, '_bkd_phase_active', True),
                (m._bkd_step.clone() if torch.is_tensor(getattr(m, '_bkd_step', None))
                 else getattr(m, '_bkd_step', None))) for m in modules]
     try:
-        # Hard-ST evaluation uses the noiseless hard order, not the relaxed
-        # fallback in the attention module. Loss pair weights remain soft.
+        # Hard-ST evaluation uses the noiseless hard edge (eval forward).
         sampling = ('hard' if order_sampling == 'hard_st' and not model.training
                     else order_sampling) if structural else 'none'
         oa.set_stage_policy('structure' if structural else 'recon',
-                            gate_sampling=gate_sampling,
                             order_sampling=sampling)
         for m, _, _ in states:
             m.set_bkd_phase_active(not structural)
         yield
     finally:
-        oa.stage, oa.gate_mode, oa.struct_gate_mode, oa.order_sampling = policy
+        oa.restore_policy(policy)
         for m, active, clock in states:
             m.set_bkd_phase_active(active)
             if structural and clock is not None:

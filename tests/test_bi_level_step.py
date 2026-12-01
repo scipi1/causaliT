@@ -122,6 +122,102 @@ class TestBiLevelGrads:
             else:
                 assert torch.allclose(a, b, atol=1e-6)
 
+    def test_registered_tensors_restored(self):
+        """Every module must still see its OWN registered Parameter after the
+        unrolled passes (functional_call leaked overrides into submodules
+        registered under two paths, e.g. the SVFA value embedding), and a
+        repeated first-order step must be unchanged."""
+        m = _bilevel_model()
+        batch = _qbatches(1)[0]
+        m.train()
+        before = [(mod, name, p) for mod in m.modules()
+                  for name, p in mod._parameters.items() if p is not None]
+        torch.manual_seed(3)
+        m._step(batch=batch, stage="train")
+        hsic_ref = float(m._last_hsic_reg)
+        m._bi_level_step(batch)
+        for mod, name, p in before:
+            assert getattr(mod, name) is p, f"{type(mod).__name__}.{name} leaked"
+        torch.manual_seed(3)
+        m._step(batch=batch, stage="train")
+        assert float(m._last_hsic_reg) == hsic_ref
+
+    def test_no_module_registered_twice(self):
+        """Every parameter has exactly ONE name (functional_call cannot
+        restore a module reachable through two paths)."""
+        m = _bilevel_model()
+        seen = {}
+        for name, p in m.named_parameters(remove_duplicate=False):
+            seen.setdefault(id(p), []).append(name)
+        dup = [v for v in seen.values() if len(v) > 1]
+        assert not dup, f"parameters with several names: {dup}"
+
+
+    def test_legacy_duplicate_keys_load(self):
+        """Checkpoints from before the single-registration fix carry the
+        duplicate role-list keys: they must load strictly and drop them."""
+        m = _bilevel_model()
+        sd = m.state_dict()
+        legacy = dict(sd)
+        for key, val in sd.items():
+            if ".embed_modules_list." in key:
+                for alias in ("value_modules_list", "structure_modules_list"):
+                    legacy[key.replace("embed_modules_list", alias)] = val
+        assert len(legacy) > len(sd)
+        fresh = _bilevel_model()
+        fresh.load_state_dict(legacy, strict=True)
+        for key, val in sd.items():
+            assert torch.equal(fresh.state_dict()[key], val)
+
+
+class TestInnerLr:
+    def test_default_is_recon_lr(self):
+        m = _bilevel_model(lr=3e-4, unrolled={"fd_epsilon": 1e-2})
+        assert m._unrolled_inner_lr == "recon"
+        assert m._unrolled_eta() == pytest.approx(3e-4)
+
+    def test_explicit_recon_and_float(self):
+        m = _bilevel_model(lr=3e-4, unrolled={"inner_lr": "recon"})
+        assert m._unrolled_eta() == pytest.approx(3e-4)
+        m = _bilevel_model(unrolled={"inner_lr": 0.05})
+        assert m._unrolled_eta() == pytest.approx(0.05)
+
+    def test_recon_live_follows_optimizer(self):
+        m = _bilevel_model(lr=3e-4, unrolled={"inner_lr": "recon_live"})
+        _attach_optimizers(m, lr=1e-3)
+        assert m._unrolled_eta() == pytest.approx(1e-3)
+        m.optimizers()[0].param_groups[0]["lr"] = 2e-5   # e.g. a scheduler
+        assert m._unrolled_eta() == pytest.approx(2e-5)
+
+    def test_invalid_values_raise(self):
+        with pytest.raises(ValueError, match="inner_lr"):
+            _bilevel_model(unrolled={"inner_lr": "adam"})
+        with pytest.raises(ValueError, match="inner_lr"):
+            _bilevel_model(unrolled={"inner_lr": -1.0})
+
+    def test_recon_live_used_in_unrolled_step(self):
+        """The unrolled gradient with recon_live (optimizer lr = x) equals the
+        one with a fixed inner_lr = x, and differs from inner_lr = 0."""
+        batch = _qbatches(1)[0]
+
+        def grads(inner_lr, opt_lr=1e-3):
+            m = _bilevel_model(unrolled={"inner_lr": inner_lr, "fd_epsilon": 1e-2})
+            _attach_optimizers(m, lr=opt_lr)
+            m.train()
+            torch.manual_seed(7)
+            m._step(batch=batch, stage="train")
+            struct = [p for p in m._structural_params if p.requires_grad]
+            return [g for g in m._darts_second_order_grads(batch[0], batch[1], struct)
+                    if g is not None]
+
+        live = grads("recon_live", opt_lr=0.2)
+        fixed = grads(0.2)
+        zero = grads(0.0)
+        assert all(torch.allclose(a, b, atol=1e-7) for a, b in zip(live, fixed))
+        assert any(not torch.allclose(a, b, atol=1e-7) for a, b in zip(live, zero))
+
+
+class TestBiLevelRest:
     def test_rest_terms_added(self):
         """With lambda_l0 > 0 the L0 gradient must ride along (live graph)."""
         m = _bilevel_model(lambda_l0=0.5)

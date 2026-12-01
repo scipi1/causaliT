@@ -119,16 +119,6 @@ def test_no_order_in_recon_is_symmetric():
     assert torch.all(S * S.transpose(0, 1) == 0)
 
 
-def test_sampled_exclusion_equals_applied_dag_hard_path():
-    m = _mod(order_exclusion_existence="sample", struct_gate_opt="gated")
-    m.train()
-    m.set_stage_policy("structure", gate_sampling="hard", order_sampling="hard")
-    q, k, v = _qk()
-    m.resample(torch.Generator().manual_seed(3))
-    m(q, k, v)
-    assert torch.all((m.last_applied_A[0] > 0).float() <= m.score_tensor_for_sparsity)
-
-
 def test_bkd_drops_keys_without_gradient():
     m = _mod(batch_key_dropout=0.5, batch_key_dropout_deterministic=True)
     m.train()
@@ -261,12 +251,20 @@ def _dual_forecaster(model_kwargs=None, **training):
         use_gradient_routing=True, structural_grad="hsic_unrolled",
         unrolled={"inner_lr": 1e-3, "fd_epsilon": 1e-2},
         hsic_aggregation="plain", hsic_exclude_descendants=False,
-        anti_adjacency_lambda=1.0, hsic_adaptive_bandwidth=True))
+        order_loss={"enabled": True}, hsic_adaptive_bandwidth=True,
+        hsic_cross_fit=True))
+    # Legacy test vocabulary: anti_adjacency_lambda=0 -> order loss off.
+    if "anti_adjacency_lambda" in training:
+        on = float(training.pop("anti_adjacency_lambda")) > 0.0
+        cfg["training"]["order_loss"] = {"enabled": on}
     cfg["training"].update(training)
     torch.manual_seed(0)
     m = AttentionSelectorForecaster(cfg)
     m.log = lambda *a, **k: None
-    return m, _qbatches(1, batch=32)[0]
+    batch = _qbatches(1, batch=32)[0]
+    # Fold B for the separate structural forward (no datamodule here).
+    m._next_cross_fit_batch = lambda: batch
+    return m, batch
 
 
 def test_structural_l0_does_not_enter_reconstruction_loss():
@@ -426,7 +424,7 @@ def test_struct_selector_is_used_only_in_structure_forwards():
     assert m.struct_gate_logits.grad.abs().sum() > 0
     assert m.order_scores.grad.abs().sum() > 0
     # Learned graph = pi_S (symmetric existence) x order.
-    pi_S = m.structural_pi(q, k)
+    pi_S = m.edge_prob()
     assert torch.allclose(m._last_pi, pi_S)
     assert torch.allclose(post[0], (pi_S * m._last_M).transpose(0, 1))
 
@@ -458,55 +456,6 @@ def test_struct_selector_routing():
 # ---------------------------------------------------------------------------
 # struct_att_selector_init="recon": one-off G_S <- G_R copy
 # ---------------------------------------------------------------------------
-def test_recon_init_copies_once_and_matches_g_r():
-    q, k, v = _qk()
-    m = _mod(struct_gate_opt=("gated" if True else "none"), struct_att_selector_init="recon")
-    ref = _mod()                                   # G_S off, same order scores
-    m.eval(); ref.eval()
-    _set_path(m, "relaxed"); _set_path(ref, "relaxed")
-    assert m.request_struct_selector_sync()
-    with torch.no_grad():
-        o1, p1, _ = m(q, k, v)
-        o2, p2, _ = ref(q, k, v)
-    # pi_S = pi_R and the structure forward equals the G_R-only module.
-    assert m.struct_selector_is_synced
-    S_ref = ref._existence_score(q, k)
-    pi_R_ref = ref.inclusion_prob(S_ref) * (1.0 - torch.eye(N))
-    assert torch.allclose(m.structural_pi(q, k), pi_R_ref, atol=1e-6)
-    # Separate G_S now multiplies the reconstruction gate rather than replacing it.
-    assert torch.isfinite(o1).all() and torch.isfinite(o2).all()
-    # Edge = G_S x order in m, order-only in ref (no G_S); eval uses the
-    # noiseless hard order for both posteriors.
-    M_det = ref.deterministic_order_mask()
-    assert torch.allclose(p1[0], (m._last_pi * M_det).transpose(0, 1), atol=1e-6)
-    assert torch.allclose(p2[0], M_det.transpose(0, 1), atol=1e-6)
-    assert torch.allclose(m._last_pi, pi_R_ref, atol=1e-6)
-    # No second copy: a later request is a no-op, the logits keep evolving.
-    with torch.no_grad():
-        m.struct_gate_logits.add_(1.0)
-    snap = m.struct_gate_logits.detach().clone()
-    assert not m.request_struct_selector_sync()
-    m(q, k, v)
-    assert torch.equal(m.struct_gate_logits, snap)
-    # Reload: the synced flag survives the state dict.
-    m2 = _mod(struct_gate_opt=("gated" if True else "none"), struct_att_selector_init="recon")
-    m2.load_state_dict(m.state_dict())
-    assert m2.struct_selector_is_synced and not m2.request_struct_selector_sync()
-
-
-def test_recon_init_guards_and_constant_unchanged():
-    with pytest.raises(ValueError, match="struct_att_selector_init"):
-        _mod(struct_gate_opt=("gated" if True else "none"), struct_att_selector_init="bogus")
-    with pytest.raises(ValueError, match="struct_att_selector_init"):
-        _mod(struct_att_selector_init="recon")                 # G_S off
-    with pytest.raises(ValueError, match="struct_att_selector_init"):
-        _mod(struct_gate_opt=("gated" if True else "none"), recon_gate_opt=("gated" if False else "none"),
-             struct_att_selector_init="recon")
-    m = _mod(struct_gate_opt=("gated" if True else "none"))            # constant init
-    assert not m.request_struct_selector_sync()
-    assert "struct_selector_synced" not in m.state_dict()
-
-
 def _trainer(ad=None):
     """Bare PhaseController with only the stage policy parsed."""
     from causaliT.training.adaptive_trainer import PhaseController as _T
@@ -515,17 +464,6 @@ def _trainer(ad=None):
     t._stage_policy = parse_stage_policy(ad or {})
     t._bkd_managed = False
     return t
-
-
-def test_trainer_requests_sync_on_structure_only():
-    t = _trainer()
-    m, _ = _dual_forecaster(model_kwargs={"struct_gate_opt": ("gated" if True else "none"),
-                                          "struct_att_selector_init": "recon"})
-    oa = m.model.order_attention()
-    t._apply_recon_forward_cfg(m, "warmup")
-    assert not oa._struct_sync_pending
-    t._apply_recon_forward_cfg(m, "structure")
-    assert oa._struct_sync_pending
 
 
 def test_trainer_applies_recon_forward_and_ladder_phases():
@@ -540,58 +478,8 @@ def test_trainer_applies_recon_forward_and_ladder_phases():
     t._apply_recon_forward_cfg(m, "final_reconstruct")      # inherits reconstruct
     assert oa.gate_mode == "soft"
     t._apply_recon_forward_cfg(m, "structure")
-    assert (oa.stage, oa.order_sampling, oa.struct_gate_mode) == ("structure", "soft", "soft")
-
-
-@pytest.mark.parametrize("struct_sel", [False, True])
-def test_hard_struct_gates_binary_with_gradient(struct_sel):
-    """Relaxed path + gate_mode hard: exact 0/1 existence of the learned pi,
-    ST gradient to the learned selector and order gradient kept."""
-    m = _mod(struct_gate_opt=("gated" if struct_sel else "none"), order_exclusion_existence="sample")
-    m.train()
-    _set_path(m, "relaxed")
-    _set_gate(m, "hard", stage="structure")
-    q, k, v = _qk()
-    m.resample(torch.Generator().manual_seed(2))
-    out, _, _ = m(q, k, v)
-    # Applied A = (G * M).T with the relaxed order M: recover G and check 0/1.
-    A = m.last_applied_A[0].detach()
-    M = m._last_M.detach()
-    off = 1.0 - torch.eye(N)
-    Z = A.transpose(0, 1)                     # G * M, source -> target
-    # G is symmetric: recover each pair from the better-conditioned direction.
-    use_t = M.transpose(0, 1) > M
-    G = torch.where(use_t, Z.transpose(0, 1) / M.transpose(0, 1).clamp_min(1e-12),
-                    Z / M.clamp_min(1e-12)) * off
-    assert torch.allclose(G, G.round(), atol=1e-4)
-    assert torch.allclose(G, G.transpose(0, 1), atol=1e-4)
-    # Same Bernoulli draw as the sampled exclusion graph (skeletons match)
-    # only with G_S on (the edge existence); without G_S the edge is the
-    # full order DAG while the mixing gate stays the G_R draw.
-    excl = m.score_tensor_for_sparsity
-    if struct_sel:
-        assert torch.all(G.round() <= ((excl + excl.transpose(0, 1)) > 0).float())
-    else:
-        # No G_S: the edge is the full DAG of the order (existence = 1).
-        skel = (excl + excl.transpose(0, 1) > 0).float()
-        assert int(skel.sum()) == N * (N - 1)
-    out.sum().backward()
-    learned = m.struct_gate_logits if struct_sel else q
-    assert learned.grad is not None and learned.grad.abs().sum() > 0
-    assert m.order_scores.grad is not None
-
-
-def test_trainer_struct_gates_config():
-    t = _trainer({"structure": {"gate_sampling": "hard", "order_sampling": "hard_st"}})
-    m, _ = _dual_forecaster(anti_adjacency_lambda=0.0)
-    oa = m.model.order_attention()
-    assert oa.struct_gate_mode == "soft"                     # default unchanged
-    t._apply_recon_forward_cfg(m, "structure")
-    assert (oa.stage, oa.order_sampling, oa.struct_gate_mode) == ("structure", "hard_st", "hard")
-    t._apply_recon_forward_cfg(m, "warmup")
-    assert (oa.stage, oa.order_sampling, oa.gate_mode) == ("recon", "none", "hard")
-    with pytest.raises(ValueError):
-        _set_gate(oa, "relaxed", stage="structure")
+    # G_R keeps the recon gate sampling in structure forwards.
+    assert (oa.stage, oa.order_sampling, oa.gate_mode) == ("structure", "soft", "hard")
 
 
 def _unused_plain_hsic():

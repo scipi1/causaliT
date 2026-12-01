@@ -40,16 +40,24 @@ class TestConfig:
             resolve_hsic_objective({"hsic_objective": "nope"})
 
     def test_anti_adjacency_from_config(self):
-        cfg = AntiAdjacencyConfig.from_config({"anti_adjacency_lambda": 0.5,
-                                               "anti_adjacency_ratio_cap": 3})
+        cfg = AntiAdjacencyConfig.from_config({
+            "order_loss": {"enabled": True, "anticausal": True,
+                           "anticausal_lambda": 0.5},
+            "anti_adjacency_ratio_cap": 3})
+        assert cfg.anticausal and cfg.transform == "log_ratio"
+        c = AntiAdjacencyConfig.from_config({"order_loss": {"enabled": True}})
+        assert c.on and not c.anticausal and c.terms == "causal"
         assert cfg.on and cfg.lam == 0.5 and cfg.ratio_cap == 3.0
         assert not AntiAdjacencyConfig.from_config({}).on
 
     @pytest.mark.parametrize("tr, match", [
-        ({"anti_adjacency_lambda": -1}, "anti_adjacency_lambda"),
-        ({"anti_adjacency_mode": "x"}, "anti_adjacency_mode"),
-        ({"anti_adjacency_test": "joint"}, "anti_adjacency_test=joint"),
-        ({"anti_adjacency_null": "per_pair", "hsic_mode": "normalized"}, "per_pair"),
+        ({"anti_adjacency_lambda": 1.0}, "anti_adjacency_lambda was removed"),
+        ({"anti_adjacency_mode": "x"}, "anti_adjacency_mode was removed"),
+        ({"order_loss": {"anticausal": True}}, "requires order_loss.enabled"),
+        ({"order_loss": {"enabled": True, "transform": "x"}}, "transform"),
+        ({"order_loss": {"enabled": True, "anticausal": True},
+          "anti_adjacency_test": "joint"}, "anti_adjacency_test=joint"),
+        ({"anti_adjacency_null": "bogus"}, "anti_adjacency_null"),
         ({"anti_adjacency_ratio_cap": 0}, "ratio_cap"),
     ])
     def test_anti_adjacency_rejects_invalid(self, tr, match):
@@ -100,8 +108,11 @@ class TestLinearTransform:
 
     def test_validation(self):
         assert AntiAdjacencyConfig.from_config({}).transform == "log_ratio"
-        with pytest.raises(ValueError, match="anti_adjacency_transform"):
-            AntiAdjacencyConfig.from_config({"anti_adjacency_transform": "bad"})
+        lin = {"order_loss": {"enabled": True, "transform": "linear"}}
+        assert AntiAdjacencyConfig.from_config(lin).transform == "linear"
+        both = {"order_loss": {"enabled": True, "transform": "linear",
+                               "anticausal": True}}
+        assert AntiAdjacencyConfig.from_config(both).transform == "log_ratio"
 
     def test_pairwise_equals_mean_of_ratios(self):
         from causaliT.utils.hsic_utils import (
@@ -109,9 +120,8 @@ class TestLinearTransform:
         x, r = _data()
         N = x.shape[1]
         cfg = AntiAdjacencyConfig.from_config({
-            "anti_adjacency_lambda": 1.0, "anti_adjacency_terms": "causal",
-            "anti_adjacency_nd": "hard", "anti_adjacency_null": "per_pair",
-            "anti_adjacency_transform": "linear"})
+            "order_loss": {"enabled": True, "transform": "linear"},
+            "anti_adjacency_nd": "hard", "anti_adjacency_null": "per_pair"})
         kernel = KernelOpts(adaptive=True)
         M = self._hard_order(N)
         loss, _, _ = anti_adjacency_loss(x, r, M, torch.ones(N, N), cfg, kernel)
@@ -127,9 +137,8 @@ class TestLinearTransform:
         x, r = _data()
         N = x.shape[1]
         cfg = AntiAdjacencyConfig.from_config({
-            "anti_adjacency_lambda": 1.0, "anti_adjacency_terms": "causal",
-            "anti_adjacency_nd": "hard", "anti_adjacency_test": "joint",
-            "anti_adjacency_transform": "linear"})
+            "order_loss": {"enabled": True, "transform": "linear"},
+            "anti_adjacency_nd": "hard", "anti_adjacency_test": "joint"})
         M = self._hard_order(N)
         loss, _, _ = joint_nd_loss(x, r, M, cfg, 1.0, True)
         T, nu, count = hsic_joint_masked(x, r, M.T, sigma=1.0, adaptive_bandwidth=True)

@@ -104,7 +104,8 @@ def test_anticausal_loss_owns_policy_and_logs_signed_terms(training, terms):
         calls.append(orientation)
         assert oa.stage == 'structure'
         assert oa.order_sampling == ('hard_st' if training else 'hard')
-        assert not oa._bkd_phase_active
+        # The order block skips BKD in structure forwards by stage; its
+        # phase flag is left untouched.
         return target, residual * 0.5 + target * 0.3
     fm = SimpleNamespace(
         model=model, separate_structure_forward=True,

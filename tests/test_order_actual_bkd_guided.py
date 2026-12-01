@@ -117,23 +117,6 @@ def test_cosine_log_tau_anneal():
     assert cosine_log_anneal(500, 2.0, 0.2, 50, 100) == pytest.approx(0.2)
 
 
-def test_order_tau_schedule_parsing():
-    import types
-    from causaliT.training.forecasters.attention_selector_forecaster import (
-        AttentionSelectorForecaster as F)
-    sched = {"tau_start": 2.0, "tau_end": 0.2, "start_epoch": 50, "anneal_epochs": 300}
-    for learnable, ok in ((False, True), (True, False)):
-        oa = _mod(order_tau_learnable=learnable, order_tau=1.0,
-                  order_tau_min=0.1, order_tau_max=2.0)
-        fake = types.SimpleNamespace(config={"training": {"order_tau_schedule": sched}},
-                                     model=types.SimpleNamespace(order_attention=lambda: oa))
-        if ok:
-            assert F._parse_order_tau_schedule(fake)["tau_end"] == 0.2
-        else:
-            with pytest.raises(ValueError):
-                F._parse_order_tau_schedule(fake)
-
-
 def test_schedule_clock_ignores_global_step():
     """Regression: with two optimizers global_step advances twice per
     batch; the schedule clock must use epoch + batch_idx / batches."""
@@ -146,27 +129,6 @@ def test_schedule_clock_ignores_global_step():
     assert F._fractional_epoch(fake, 2) == pytest.approx(10.5)
     fake._trainer.num_training_batches = float("inf")
     assert F._fractional_epoch(fake, 2) == pytest.approx(10.0)
-
-
-def test_guided_bkd_hard_source_reaches_targets():
-    """source=hard: drop is exactly p_sel / p_unsel on the step's sampled
-    M_actual, even with a huge tau (flat soft M)."""
-    captured = {}
-    for src in ("hard", "soft"):
-        m = _mod(batch_key_dropout=0.5, bkd_order_guided={**GUIDE, "source": src},
-                 order_tau=50.0)
-        m.set_bkd_guide_epoch(1e6)
-        orig = m.bkd_guided_drop
-        m.bkd_guided_drop = lambda p, M, o=orig: captured.__setitem__(src, o(p, M)) or captured[src]
-        _run(m)
-        hard = m.last_M_actual_hard.T
-        off = ~torch.eye(N, dtype=torch.bool)
-        d = captured[src][off]
-        if src == "hard":
-            torch.testing.assert_close(captured[src], torch.where(hard > 0.5, 0.05, 0.85)
-                                       .masked_fill(~off, captured[src][0, 0]))
-        else:
-            assert d.min() > 0.3 and d.max() < 0.6     # flat soft M -> ~uniform
 
 
 def test_invalid_guide_config():
