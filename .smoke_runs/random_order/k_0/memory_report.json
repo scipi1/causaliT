@@ -1,0 +1,99 @@
+{
+  "device": "NVIDIA GeForce RTX 4060 Laptop GPU",
+  "device_total_bytes": 8585281536,
+  "batch_idx": 0,
+  "batch_shapes": [
+    [
+      64,
+      2,
+      2
+    ],
+    [
+      64,
+      18,
+      2
+    ]
+  ],
+  "allocated_before_bytes": 49114624,
+  "allocated_after_bytes": 126452736,
+  "reserved_after_bytes": 505413632,
+  "peak_allocated_before_bytes": 66762240,
+  "peak_allocated_after_bytes": 487823872,
+  "top_ops_by_self_device_memory": [
+    {
+      "op": "aten::mul",
+      "calls": 3528,
+      "self_device_bytes": 674239488
+    },
+    {
+      "op": "aten::mm",
+      "calls": 1797,
+      "self_device_bytes": 358523904
+    },
+    {
+      "op": "aten::threshold_backward",
+      "calls": 180,
+      "self_device_bytes": 240386048
+    },
+    {
+      "op": "aten::add",
+      "calls": 477,
+      "self_device_bytes": 192769536
+    },
+    {
+      "op": "aten::addmm",
+      "calls": 168,
+      "self_device_bytes": 174448640
+    },
+    {
+      "op": "aten::clamp_min",
+      "calls": 131,
+      "self_device_bytes": 157500416
+    },
+    {
+      "op": "aten::empty_strided",
+      "calls": 1944,
+      "self_device_bytes": 66167808
+    },
+    {
+      "op": "aten::resize_",
+      "calls": 4059,
+      "self_device_bytes": 63225344
+    },
+    {
+      "op": "aten::sub",
+      "calls": 2357,
+      "self_device_bytes": 34641408
+    },
+    {
+      "op": "aten::div",
+      "calls": 2513,
+      "self_device_bytes": 28150272
+    },
+    {
+      "op": "aten::neg",
+      "calls": 1647,
+      "self_device_bytes": 26893312
+    },
+    {
+      "op": "aten::cat",
+      "calls": 63,
+      "self_device_bytes": 25777152
+    },
+    {
+      "op": "aten::pow",
+      "calls": 2082,
+      "self_device_bytes": 20750336
+    },
+    {
+      "op": "aten::exp",
+      "calls": 842,
+      "self_device_bytes": 13766656
+    },
+    {
+      "op": "aten::empty",
+      "calls": 8439,
+      "self_device_bytes": 13498368
+    }
+  ]
+}

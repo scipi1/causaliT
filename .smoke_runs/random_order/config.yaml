@@ -1,0 +1,333 @@
+experiment:
+  d_model_set: 20
+  n_heads: 1
+  d_ff_mult: 4.0
+  d_qk_mult: 1.0
+  d_ff: 80
+  d_qk: 20
+  output_mlp_layers: 4
+  dropout: 0.0
+  lr: 0.0005
+  batch_size: 64
+  max_epochs: 3
+  attention_type: GatedCrossAttention
+  self_attention_type: OrderFactorizedSelfAttention
+  init_tau_cross: 0.5
+  init_tau_self: 0.5
+  init_gamma: -1.1
+  init_zeta: 1.1
+  shared_dag_across_heads: true
+  order_noise_scale: 1.0
+  order_tau: 50.0
+  order_tau_learnable: false
+  order_tau_min: 0.1
+  order_tau_max: 50.0
+  order_tau_parameterization: softplus
+  order_sinkhorn_iters: 20
+  order_r_init: flat
+  order_existence_threshold: 0.5
+  order_detach_exclusion: true
+  order_exclusion_tnorm: min
+  struct_att_selector_init_logit: 5.0
+  comps_embed: svfa
+  use_gradient_routing: true
+  struct_embedding_type: orthogonal_fixed
+  free_query_embedding: true
+  query_exclude_self: true
+  query_centroid_init: true
+  key_projection_type: orthogonal
+  orthogonal_key_scale: false
+  homogeneous_nodes: true
+  shared_query: false
+  shared_key: false
+  query_centroid_max_p: 0.8209
+  score_at_init: null
+  transitive_correction: false
+  transitive_alpha: 0.5
+  transitive_delta: 0.5
+  transitive_tnorm: min
+  transitive_margin: true
+  transitive_symmetric: true
+  remove_query_projection: true
+  remove_key_projection: true
+  per_node_output: true
+  per_node_output_layers: 4
+  per_node_adjacency_context: film
+  n_nodes: 20
+  n_source: 2
+  n_input: 18
+  per_node_output_hidden: 256
+model:
+  model_object: AttentionSelectorLayer
+  embed_dim:
+    d_model_set: 20
+    val_emb_hidden: 20
+    var_emb_hidden: 20
+  kwargs:
+    model: AttentionSelectorLayer
+    ds_embed_S:
+      setting:
+        d_model: 20
+        sparse_grad: false
+      modules:
+      - idx: 0
+        embed: linear_per_node
+        label: value
+        role: value
+        kwargs:
+          input_dim: 1
+          embedding_dim: 20
+          num_variables: 2
+      - idx: 1
+        embed: nn_embedding
+        label: variable
+        role: structure
+        kwargs:
+          num_embeddings: 3
+          embedding_dim: 20
+          padding_idx: 0
+          sparse: false
+          max_norm: 1
+      - idx: 0
+        embed: mask
+        label: value_missing
+        kwargs: {}
+    comps_embed_S: svfa
+    ds_embed_X:
+      setting:
+        d_model: 20
+        sparse_grad: false
+      modules:
+      - idx: 0
+        embed: linear_per_node
+        label: value
+        role: value
+        kwargs:
+          input_dim: 1
+          embedding_dim: 20
+          num_variables: 18
+      - idx: 1
+        embed: nn_embedding
+        label: variable
+        role: structure
+        kwargs:
+          num_embeddings: 19
+          embedding_dim: 20
+          padding_idx: 0
+          sparse: false
+          max_norm: 1
+      - idx: 0
+        embed: mask
+        label: value_missing
+        kwargs: {}
+    comps_embed_X: svfa
+    attention_type: GatedCrossAttention
+    n_heads: 1
+    init_tau_cross: 0.5
+    init_tau_self: 0.5
+    init_gamma: -1.1
+    init_zeta: 1.1
+    shared_dag_across_heads: true
+    struct_embedding_type: orthogonal_fixed
+    free_query_embedding: true
+    query_exclude_self: true
+    query_centroid_init: true
+    key_projection_type: orthogonal
+    orthogonal_key_scale: false
+    self_attention_type: OrderFactorizedSelfAttention
+    homogeneous_nodes: true
+    order_noise_scale: 1.0
+    order_tau: 50.0
+    order_tau_learnable: false
+    order_tau_min: 0.1
+    order_tau_max: 50.0
+    order_tau_parameterization: softplus
+    order_sinkhorn_iters: 20
+    order_r_init: flat
+    order_existence_threshold: 0.5
+    order_detach_exclusion: true
+    order_exclusion_tnorm: min
+    struct_att_selector_init_logit: 5.0
+    shared_query: false
+    shared_key: false
+    remove_query_projection: true
+    remove_key_projection: true
+    dropout_emb: 0.0
+    dropout_attn_out: 0.0
+    dropout_ff: 0.0
+    dropout_qkv: 0.0
+    attention_dropout: 0.0
+    batch_key_dropout: 0.0
+    batch_key_dropout_p_final: null
+    batch_key_dropout_annealing_batches: null
+    batch_key_dropout_min_keys: 0
+    batch_key_dropout_deterministic: true
+    batch_key_dropout_eval: true
+    batch_key_dropout_eval_seed: 12345
+    activation: gelu
+    norm: none
+    use_final_norm: false
+    device: cuda
+    out_dim: 1
+    d_ff: 80
+    d_model: 20
+    d_qk: 20
+    S_seq_len: 2
+    X_seq_len: 18
+    output_mlp_layers: 4
+    output_mlp_hidden: 80
+    output_mlp_activation: relu
+    output_mlp_dropout: 0.0
+    per_node_output: true
+    per_node_output_hidden: 256
+    per_node_output_layers: 4
+    per_node_adjacency_context: film
+    bkd_order_guided:
+      enabled: false
+training:
+  nodewise_update:
+    enabled: false
+    topk: 1
+    reset_every_stage: true
+  optimizer: adamw
+  lr: 0.0005
+  weight_decay: 0.01
+  structural_optimizer: adamw
+  structural_lr: 0.001
+  structural_weight_decay: 0.01
+  use_scheduler: false
+  loss_fn: mse
+  lambda_recon: 1.0
+  lambda_struct_recon: 0.0
+  batch_size: 64
+  max_epochs: 3
+  k_fold: 1
+  seed: 1
+  data_seed: 1
+  save_ckpt_every_n_epochs: 10
+  lambda_hsic: 1.0
+  hsic_aggregation: plain
+  anti_adjacency_eps: 0.1
+  order_loss:
+    enabled: true
+    transform: linear
+    anticausal: false
+  hsic_sigma: 1.0
+  hsic_adaptive_bandwidth: true
+  hsic_kernel_source: rbf
+  hsic_mode: biased
+  nhsic_epsilon: 0.01
+  hsic_cross_fit: true
+  hsic_cross_fit_ratio: 0.5
+  hsic_bkd_exclude_dropped: false
+  hsic_freeze_bandwidth: false
+  hsic_bandwidth_multipliers: null
+  lambda_group_l1: 0.0
+  lambda_l0: 0.0
+  kappa: 0.0
+  kappa_max_hsic_pct: 0.0
+  lambda_l0_max_hsic_pct: 0.0
+  hsic_safeguard_ema: 0.9
+  log_l0_hsic_interference: true
+  interference_log_every_n_epochs: 1
+  use_gradient_routing: true
+  use_oracle_attention: false
+  use_hard_masks: false
+  hard_mask_files:
+    dec_cross: dec1_cross_att_mask.csv
+    dec_self: dec1_self_att_mask.csv
+  lambda_hsic_cross: 0.0
+  lambda_hsic_self: 0.0
+  lambda_score_sparse: 0.0
+  lambda_self_score_sparse: 0.0
+  lambda_cross_score_sparse: 0.0
+  lambda_noise_prior: 0.0
+  lambda_sparse: 0.0
+  lambda_sparse_cross: 0.0
+  structural_grad: hsic
+  unrolled:
+    inner_lr: recon_live
+    fd_epsilon: 0.01
+    every: 1
+  hsic_constraint:
+    enabled: false
+  acyclicity_constraint:
+    enabled: false
+  centroid_commit:
+    enabled: false
+  early_stopping:
+    enabled: false
+    monitor: val_loss_x
+    patience: 30
+    min_delta: 1.0e-05
+    mode: min
+  log_hsic_rows: true
+  log_dag_metrics: true
+  dag_metrics_every_n_epochs: 1
+  separate_structure_forward: true
+  order_tau_lr_mult: 30.0
+  detach_order_mask: true
+  anti_adjacency_detach_c_residuals: false
+  order_path_surgery: false
+  anti_adjacency_nd: hard
+  anti_adjacency_null: per_pair
+  anti_adjacency_test: pairwise
+  num_workers: 0
+data:
+  dataset: random_n20_k4_er_nonlinear_gaussian_s1_nzscore
+  filename_input: ds.npz
+  train_file: null
+  test_file: null
+  val_idx: 0
+  test_ds_ixd: null
+  max_data_size: 512
+  S_seq_len: 2
+  X_seq_len: 18
+  Y_seq_len: 0
+  num_embeddings_S: 3
+  num_embeddings_X: 19
+  num_embeddings_Y: 0
+  num_embeddings_shared: 21
+  feature_indices:
+    value: 0
+    variable: 1
+  data_root: C:\Users\ScipioneFrancesco\Documents\Projects\causaliT\data
+evaluation:
+  functions: []
+special:
+  mode: []
+adaptive_training:
+  schedule:
+  - warmup
+  - joint
+  total_epoch_budget: 3
+  monitor: val_x_mae
+  order_tau_final: 0.15
+  order_tau_anneal_start: on_structure
+  order_tau_sharp_fraction: 0.8
+  warmup:
+    batch_key_dropout: 0.0
+    max_epochs: 1
+    min_epochs: 1
+    plateau_patience: 20
+    plateau_min_delta: 0.005
+  joint:
+    structural_grad: hsic
+    max_epochs: 2
+    min_epochs: 2
+    hsic_patience: 0
+    hsic_min_delta: 0.005
+    recon_patience: 0
+    tau_guard: null
+    train_struct_gate: false
+    batch_key_dropout: 0.0
+    lambda_hsic: 1.0
+    lambda_l0: 0.0
+  recon:
+    gate_opt: gated
+    gate_sampling: hard
+    order_sampling: random
+  structure:
+    gate_opt: gated
+    combine: soft
+    order_sampling: hard_st

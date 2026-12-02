@@ -27,10 +27,12 @@ def forward_policy(model, structural, order_sampling='soft'):
         # Hard-ST evaluation uses the noiseless hard edge (eval forward).
         sampling = ('hard' if order_sampling == 'hard_st' and not model.training
                     else order_sampling) if structural else 'none'
+        if not structural and getattr(model, 'random_reconstruction_order', False):
+            sampling = 'random'
         oa.set_stage_policy('structure' if structural else 'recon',
                             order_sampling=sampling)
         for m, _, _ in states:
-            m.set_bkd_phase_active(not structural)
+            m.set_bkd_phase_active(not structural and sampling != 'random')
         yield
     finally:
         oa.restore_policy(policy)

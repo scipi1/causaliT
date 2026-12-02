@@ -40,10 +40,16 @@ def test_empty_singleton_and_ties():
 
 
 @pytest.mark.parametrize("field,value", [("test", "joint"), ("nd", "soft"),
-    ("terms", "both"), ("support", "graph"), ("detach_order_mask", False)])
+    ("terms", "both"), ("support", "graph")])
 def test_reject_incompatible(field, value):
     with pytest.raises(ValueError, match="row_max_rest"):
         replace(config(), **{field: value}).validate()
+
+
+def test_detach_order_mask_false_allowed():
+    # Weight path (v2_surgery): the support is detached inside row_max_rest_mean,
+    # so detach_order_mask=false only adds the order-mask gradient on the values.
+    replace(config(), detach_order_mask=False).validate()
 
 
 def test_exact_and_aggregated_paths_match():

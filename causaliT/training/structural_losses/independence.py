@@ -232,9 +232,12 @@ class AntiAdjacencyConfig:
         if self.aggregation == "row_max_rest" and (
                 self.test != "pairwise" or self.nd != "hard" or
                 self.terms != "causal" or self.mode != "causal_only" or
-                self.support != "order" or not self.detach_order_mask):
+                self.support != "order"):
             raise ValueError("row_max_rest requires pairwise, nd=hard, terms=causal, "
-                             "mode=causal_only, support=order and detach_order_mask=true.")
+                             "mode=causal_only and support=order. "
+                             "detach_order_mask is free: with it false the support is "
+                             "still detached (row_max_rest_mean) and only the loss "
+                             "values carry the order-mask gradient (weight path).")
         if self.test == "joint" and (self.nd != "hard" or self.terms != "causal"
                                      or self.mode != "causal_only" or hsic_mode != "biased"):
             raise ValueError("anti_adjacency_test=joint requires anti_adjacency_nd=hard, "

@@ -35,8 +35,8 @@ prob.detach()``.  Eval: ``(pi_S > thr) * M_hard`` with the noiseless order
 Stage policy (``set_stage_policy(stage, gate_sampling, order_sampling)``):
 
 * ``stage="recon"``: ``A = G_R * E_R``, ``E_R`` = recon order mask
-  (``none`` | ``hard`` | ``soft`` | ``oriented``), never trained here.  BKD
-  is applied (reconstruction forwards only).
+  (``none`` | ``hard`` | ``soft`` | ``oriented`` | ``random``), never trained
+  here. Random uses a uniform order independent of scores and bypasses BKD.
 * ``stage="structure"``: ``A = G_R.detach() * E`` with ``E`` the structural
   edge per ``order_sampling``: ``soft`` (= prob), ``hard_st`` (sampled,
   straight-through), ``hard`` (sampled, detached) or ``none`` (= pi_S).
@@ -100,7 +100,7 @@ _COMBINE = ("soft", "hard")
 # Order sampling per stage.  "oriented" is the hard order with a dedicated
 # Gumbel scale and a per-step orientation (driven by trainer / forecaster).
 _ORDER_SAMPLING = {
-    "recon": ("none", "hard", "soft", "oriented"),
+    "recon": ("none", "hard", "soft", "oriented", "random"),
     "structure": ("soft", "hard", "hard_st", "none"),
 }
 _ORIENTATIONS = ("causal", "anticausal")
@@ -625,6 +625,24 @@ class OrderFactorizedSelfAttention(BKDMixin, nn.Module):
         """Hard noiseless order mask (sort of the scores), source -> target."""
         return self.order_mask(hard_assignment(self.theta()))
 
+    def random_reconstruction_mask(self) -> torch.Tensor:
+        """Uniform order independent of learned scores, shared across a batch.
+
+        Training reuses step noise so repeated forwards share the same mask.
+        Evaluation uses the resettable BKD seed/counter without global RNG.
+        """
+        if self.training:
+            ranks = self._get_noise()["gumbel"][0].argsort().argsort()
+        else:
+            gen = torch.Generator(device=self.order_scores.device)
+            gen.manual_seed(self._bkd_eval_seed + int(self._bkd_eval_step.item()))
+            ranks = torch.randperm(self.num_nodes, device=self.order_scores.device,
+                                   generator=gen)
+            self._bkd_eval_step += 1
+        mask = (ranks[:, None] < ranks[None, :]).to(self.order_scores.dtype)
+        self.last_random_reconstruction_mask = mask.detach()
+        return mask
+
     @staticmethod
     def _mirror_upper(x: torch.Tensor) -> torch.Tensor:
         """Copy the strict upper triangle onto the lower one (zero diagonal)."""
@@ -777,7 +795,9 @@ class OrderFactorizedSelfAttention(BKDMixin, nn.Module):
                 E = pi_S
         else:
             # Recon forwards never train the order or G_S.
-            if osamp == "soft":
+            if osamp == "random":
+                E = self.random_reconstruction_mask()
+            elif osamp == "soft":
                 E = M.detach()
             elif osamp in ("hard", "oriented"):
                 if osamp == "oriented" and self.training and self.recon_noise_scale is not None:
@@ -798,7 +818,7 @@ class OrderFactorizedSelfAttention(BKDMixin, nn.Module):
         # Batch-key dropout: reconstruction forwards only.  The structural
         # forward realises its own key subset (the edge).
         keep = None
-        if not is_struct:
+        if not is_struct and osamp != "random":
             if self.bkd_guide is not None and float(self.bkd_guide_frac) > 0.0:
                 # Guide follows the combination: soft -> pi_S * M, hard ->
                 # the step's sampled edge.  Child <- parent per orientation.

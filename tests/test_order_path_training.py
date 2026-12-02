@@ -18,6 +18,33 @@ def test_projection():
     torch.testing.assert_close(protect_weight(w * 0, r), r)
 
 
+@pytest.mark.parametrize('anticausal', [False, True])
+def test_frozen_order_surgery_preserves_other_gradients(anticausal):
+    """Warmup has a live residual loss but a graph-free order weight loss."""
+    from causaliT.training.forecasters.attention_selector_forecaster import AttentionSelectorForecaster
+
+    scores = torch.nn.Parameter(torch.tensor([0.2, -0.1]), requires_grad=False)
+    recon = torch.nn.Parameter(torch.tensor(0.3))
+    weight = scores.sum()
+    residual = recon.square()
+    loss = weight + residual
+    fm = SimpleNamespace(
+        model=SimpleNamespace(order_attention=lambda: SimpleNamespace(order_scores=scores)),
+        order_path_surgery=True, order_anticausal_surgery=anticausal,
+        _c_weight_loss=weight, _c_residual_loss=residual, _c_path_loss=loss,
+        manual_backward=lambda value: value.backward())
+    fm._causal_reference_backward = lambda value: AttentionSelectorForecaster._causal_reference_backward(fm, value)
+    AttentionSelectorForecaster._structural_backward(fm, loss)
+    assert scores.grad is None
+    torch.testing.assert_close(recon.grad, torch.tensor(0.6))
+
+
+def test_graph_free_structural_loss_skips_backward():
+    from causaliT.training.forecasters.attention_selector_forecaster import AttentionSelectorForecaster
+
+    AttentionSelectorForecaster._structural_backward(SimpleNamespace(), torch.tensor(0.0))
+
+
 @pytest.mark.parametrize('sampling,training,expected', [
     ('soft', True, 'soft'), ('hard_st', True, 'hard_st'),
     ('hard_st', False, 'hard')])

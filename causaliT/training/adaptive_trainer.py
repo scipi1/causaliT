@@ -1101,6 +1101,9 @@ class PhaseController(Callback):
         if model is None or not callable(getattr(model, "set_stage_policy", None)):
             return
         pol = self._stage_policy
+        # Separate forwards otherwise default to the legacy order-free policy.
+        recon_policy = pol["phases"].get(phase, pol["recon"])["order_sampling"]
+        model.random_reconstruction_order = recon_policy == "random"
         if phase in ("structure", "joint"):
             gates = pol["recon"]["gate_sampling"]
             osamp = pol["structure"]["order_sampling"]

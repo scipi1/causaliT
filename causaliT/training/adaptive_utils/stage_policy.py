@@ -6,7 +6,7 @@ Schema (``adaptive_training``)::
     recon:
       gate_opt: gated | none                # G_R (mixing gate of the regressor)
       gate_sampling: hard | soft            # ST Bernoulli | Hard-Concrete (G_R)
-      order_sampling: none | hard | soft | oriented
+      order_sampling: none | hard | soft | oriented | random
       oriented: {p_anticausal: 0.5, noise_scale: 1.0}   # order_sampling=oriented
     structure:
       gate_opt: gated | directional_free | none  # G_S architecture
@@ -25,7 +25,7 @@ RECON_GATE_OPTS = ("gated", "none")
 STRUCT_GATE_OPTS = ("gated", "directional_free", "none")
 STRUCT_COMBINE = ("soft", "hard")
 GATE_SAMPLING = ("hard", "soft")
-RECON_ORDER_SAMPLING = ("none", "hard", "soft", "oriented")
+RECON_ORDER_SAMPLING = ("none", "hard", "soft", "oriented", "random")
 STRUCT_ORDER_SAMPLING = ("soft", "hard", "hard_st", "none")
 RECON_PHASES = ("warmup", "reconstruct", "final_reconstruct")
 

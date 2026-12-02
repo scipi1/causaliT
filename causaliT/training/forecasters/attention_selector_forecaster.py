@@ -225,6 +225,9 @@ class AttentionSelectorForecaster(pl.LightningModule):
         from causaliT.training.structural_losses import resolve_order_loss
         mkw["dual_order_regressors"] = resolve_order_loss(config["training"])["anticausal"]
         self.model = AttentionSelectorLayer(**mkw)
+        self.model.random_reconstruction_order = (
+            config.get('adaptive_training', {}).get('recon', {}).get('order_sampling') == 'random'
+        )
         transition = config['training'].get('struct_selector_transition', {})
         self._selector_transition_epochs = int(transition.get('epochs', 0))
         if self._selector_transition_epochs < 0 or transition.get('schedule', 'linear') != 'linear':
@@ -2081,6 +2084,26 @@ class AttentionSelectorForecaster(pl.LightningModule):
                 batch_size=x_target.shape[0], prog_bar=False, sync_dist=True,
             )
 
+    def _log_conditioning_gap(self, baseline, conditioned, target, n_source):
+        """Compare existing validation forwards without changing their state."""
+        errors = {}
+        for name, prediction in (("baseline", baseline), ("conditioned", conditioned)):
+            residual = prediction.detach().squeeze(-1) - target.detach()
+            errors[name] = {"mae": residual.abs().mean(),
+                            "mse": residual.square().mean()}
+            if name == "conditioned":
+                for i, value in enumerate(residual.square().mean(dim=0)):
+                    label = f"S{i + 1}" if i < n_source else f"X{i - n_source + 1}"
+                    self.log(f"val_conditioned_mse_{label}", value, on_step=False,
+                             on_epoch=True, batch_size=target.shape[0], sync_dist=True)
+            for metric, value in errors[name].items():
+                self.log(f"val_recon_{name}_{metric}", value, on_step=False,
+                         on_epoch=True, batch_size=target.shape[0], sync_dist=True)
+        for metric in ("mae", "mse"):
+            self.log(f"val_recon_gap_{metric}",
+                     errors["conditioned"][metric] - errors["baseline"][metric],
+                     on_step=False, on_epoch=True, batch_size=target.shape[0], sync_dist=True)
+
     @log_residual_bandwidths
     def _step(self, batch, stage: str = "train"):
         # Unpack Ã¢â‚¬â€ support (S, X) and (S, X, Y)
@@ -2199,6 +2222,11 @@ class AttentionSelectorForecaster(pl.LightningModule):
             else:
                 pred_h = self.forward(S_h, X_h)[0]
             target_h = torch.nan_to_num(x_val_h)
+            if stage == "val" and getattr(self, "separate_structure_forward", False):
+                self._log_conditioning_gap(
+                    pred_x, pred_h, target_h,
+                    S.shape[1] if self.homogeneous_nodes else 0,
+                )
             residuals = target_h.squeeze() - pred_h.squeeze()
             if self.homogeneous_nodes:
                 combined_source = target_h.squeeze()
@@ -4664,11 +4692,16 @@ class AttentionSelectorForecaster(pl.LightningModule):
         if not loss_structural.requires_grad:
             return
         if getattr(self, 'order_path_surgery', False):
+            scores = self.model.order_attention().order_scores
+            # Warmup/reconstruction freezes order scores, but residual losses
+            # can still have a graph. Preserve their backward without surgery.
+            if not scores.requires_grad:
+                self.manual_backward(loss_structural)
+                return
             if getattr(self, 'order_anticausal_surgery', False):
                 self._causal_reference_backward(loss_structural)
                 return
             from causaliT.training.forecaster_utils.order_path_training import protect_weight
-            scores = self.model.order_attention().order_scores
             gw, = torch.autograd.grad(self._c_weight_loss, scores, retain_graph=True)
             gr, = torch.autograd.grad(self._c_residual_loss, scores, retain_graph=True)
             scale, = torch.autograd.grad(loss_structural, self._c_path_loss,
@@ -5897,6 +5930,8 @@ class AttentionSelectorForecaster(pl.LightningModule):
                  on_step=False, on_epoch=True)
 
     def validation_step(self, batch, batch_idx):
+        if batch_idx == 0 and getattr(self.model, 'random_reconstruction_order', False):
+            self.model.order_attention()._bkd_eval_step.zero_()
         # Bilevel gate: cache the first max_val_batches val batches (detached)
         # for the paired refit probes.  Filled once; also covers the initial
         # sanity-check pass so probes can fire from epoch 0.
@@ -5908,6 +5943,8 @@ class AttentionSelectorForecaster(pl.LightningModule):
         return total_loss
 
     def test_step(self, batch, batch_idx):
+        if batch_idx == 0 and getattr(self.model, 'random_reconstruction_order', False):
+            self.model.order_attention()._bkd_eval_step.zero_()
         total_loss, _, _ = self._step(batch, stage="test")
         return total_loss
 
