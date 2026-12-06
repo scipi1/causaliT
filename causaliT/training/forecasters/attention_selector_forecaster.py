@@ -2124,6 +2124,12 @@ class AttentionSelectorForecaster(pl.LightningModule):
             from causaliT.training.forecaster_utils.order_path_training import forward_policy
             with forward_policy(self.model, structural=False):
                 pred_x, attention_weights, aux = self.forward(S, X)
+                oa = self.model.order_attention()
+                if stage == "train" and oa.order_sampling == "guided":
+                    self.log("recon_order/p_random", float(oa.recon_p_random),
+                             on_step=False, on_epoch=True, batch_size=X.shape[0])
+                    self.log("recon_order/random_fraction", float(oa.last_recon_random),
+                             on_step=False, on_epoch=True, batch_size=X.shape[0])
         else:
             pred_x, attention_weights, aux = self.forward(S, X)
 
@@ -5389,13 +5395,15 @@ class AttentionSelectorForecaster(pl.LightningModule):
             if not aa.on:
                 raise ValueError('aggregate_minibatches requires order_loss.enabled.')
             if (aa.anticausal or aa.nd != 'hard' or aa.support != 'order'
-                    or self.order_path_surgery or tr.get('hsic_bkd_exclude_dropped', False)
+                    or tr.get('hsic_bkd_exclude_dropped', False)
                     or tr.get('hsic_mode', 'biased') != 'biased'
                     or not tr.get('hsic_cross_fit', False)):
                 raise ValueError(
                     'aggregate_minibatches requires order_loss.anticausal=false, '
-                    'nd=hard, support=order, hsic_mode=biased, hsic_cross_fit=true, '
-                    'no order_path_surgery and hsic_bkd_exclude_dropped=false.')
+                    'nd=hard, support=order, hsic_mode=biased, hsic_cross_fit=true '
+                    'and hsic_bkd_exclude_dropped=false.')
+            # Surgery + aggregation: pairwise only (EpochHSICAggregator.step_paths);
+            # joint is excluded below (needs a detached mask, surgery forbids it).
             if aa.test == 'joint' and not aa.detach_order_mask:
                 raise ValueError('aggregate_minibatches with test=joint requires '
                                  'detach_order_mask=true.')
@@ -5458,6 +5466,13 @@ class AttentionSelectorForecaster(pl.LightningModule):
             # Aggregated mode (train): value = global objective of the epoch,
             # gradient = minibatch surrogate (residual path) + M path.
             self._last_anti_adjacency_stats = agg.stats()
+            if surgery:
+                # Path split for order-path surgery (first order and the
+                # unrolled refit pass): residual = surrogate, weight = M path.
+                paths = agg.step_paths(target, r_c, M)
+                for key, value in paths.items():
+                    setattr(self, f"_{key}_loss", value)
+                return paths["c_path"]
             return agg.step_loss(target, r_c, M)
 
         if cfg.test == "joint":
@@ -6075,6 +6090,10 @@ class AttentionSelectorForecaster(pl.LightningModule):
             checkpoint["order_tau"] = {"value": float(oa.perm_tau)}
         if oa is not None and getattr(oa, "order_window", None) is not None:
             checkpoint["order_window"] = {"value": int(oa.order_window)}
+        # Scheduled G_S offset (plain float): offline loading must see the
+        # pi_S of the saved step.
+        if oa is not None and getattr(oa, "struct_gate_offset", 0.0) != 0.0:
+            checkpoint["struct_gate_offset"] = {"value": float(oa.struct_gate_offset)}
 
     def on_load_checkpoint(self, checkpoint: dict) -> None:
         self._structural_dynamics = None
@@ -6089,6 +6108,9 @@ class AttentionSelectorForecaster(pl.LightningModule):
         _win = checkpoint.get("order_window")
         if _win is not None and _oa is not None:
             _oa.set_order_window(int(_win["value"]))
+        _gso = checkpoint.get("struct_gate_offset")
+        if _gso is not None and _oa is not None and hasattr(_oa, "set_struct_gate_offset"):
+            _oa.set_struct_gate_offset(float(_gso["value"]))
         """
         Strip BKD state-dict keys that don't exist in the current model.
 

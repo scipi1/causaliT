@@ -733,6 +733,51 @@ class PhaseController(Callback):
                 f"order_tau_schedule={self.order_tau_schedule!r} requires "
                 "order_tau_final and order_tau_anneal_end (or a total budget).")
         self._order_tau_init: Optional[float] = None   # latched at first update
+        # G_S temperature anneal (gated G_S only; global epoch, geometric):
+        #   struct_gate_tau_init / _final, struct_gate_tau_anneal_start / _end.
+        # Off when struct_gate_tau_init is unset (gate untempered, tau=1).
+        # struct_gate_logit_reset: value written into every G_S logit once,
+        # at the start of a fresh (non-resumed) run, after the warm start.
+        _gt0 = ad.get("struct_gate_tau_init", None)
+        self.struct_gate_tau_init: Optional[float] = None if _gt0 is None else float(_gt0)
+        self.struct_gate_tau_final: float = float(
+            ad.get("struct_gate_tau_final", self.struct_gate_tau_init or 1.0))
+        self.struct_gate_tau_anneal_start: int = int(ad.get("struct_gate_tau_anneal_start", 0))
+        self.struct_gate_tau_anneal_end: int = int(ad.get(
+            "struct_gate_tau_anneal_end", self.struct_gate_tau_anneal_start))
+        if self.struct_gate_tau_init is not None and not (
+                self.struct_gate_tau_init > 0.0 and self.struct_gate_tau_final > 0.0):
+            raise ValueError("struct_gate_tau_init / _final must be > 0.")
+        if self.struct_gate_tau_anneal_end < self.struct_gate_tau_anneal_start:
+            raise ValueError("struct_gate_tau_anneal_end must be >= _start.")
+        _reset = ad.get("struct_gate_logit_reset", None)
+        self.struct_gate_logit_reset: Optional[float] = (
+            None if _reset is None else float(_reset))
+        # G_S offset anneal (gated G_S only; global epoch, linear):
+        #   pi_S = sigmoid((logit - l0_offset - offset) / tau_S).
+        # Held at _init before the start, linear to _final over
+        # _anneal_epochs, then constant.  _anneal_start: int epoch or
+        # "on_alternate" (latched at the first structure-phase entry).
+        # Off when struct_gate_offset_init is unset.
+        _go0 = ad.get("struct_gate_offset_init", None)
+        self.struct_gate_offset_init: Optional[float] = None if _go0 is None else float(_go0)
+        self.struct_gate_offset_final: float = float(
+            ad.get("struct_gate_offset_final", self.struct_gate_offset_init or 0.0))
+        self.struct_gate_offset_anneal_epochs: int = int(
+            ad.get("struct_gate_offset_anneal_epochs", 0))
+        if self.struct_gate_offset_anneal_epochs < 0:
+            raise ValueError("struct_gate_offset_anneal_epochs must be >= 0.")
+        _gos = ad.get("struct_gate_offset_anneal_start", 0)
+        self.struct_gate_offset_on_alternate: bool = (_gos == "on_alternate")
+        if not self.struct_gate_offset_on_alternate and not isinstance(_gos, int):
+            raise ValueError("struct_gate_offset_anneal_start must be an int or "
+                             f"'on_alternate', got {_gos!r}.")
+        # Latched start epoch (None until latched for on_alternate).
+        self._struct_gate_offset_start: Optional[int] = (
+            None if self.struct_gate_offset_on_alternate else int(_gos))
+        # Guided recon order: global epoch of the first guided phase entry
+        # (start of the p_random anneal); None until latched.
+        self._p_random_start: Optional[int] = None
         self._order_noise_init: Optional[float] = None
         if self.final_enabled and self.final_max_epochs <= 0:
             logger.warning(
@@ -1102,18 +1147,26 @@ class PhaseController(Callback):
             return
         pol = self._stage_policy
         # Separate forwards otherwise default to the legacy order-free policy.
-        recon_policy = pol["phases"].get(phase, pol["recon"])["order_sampling"]
-        model.random_reconstruction_order = recon_policy == "random"
+        sp = pol["phases"].get(phase, pol["recon"])
+        recon_policy = sp["order_sampling"]
+        model.reconstruction_order_sampling = recon_policy
+        oa = model.order_attention()
+        epoch = int(getattr(pl_module, "current_epoch", 0) or 0)
+        start = getattr(self, "_p_random_start", None)
+        if sp["order_options"]["mode"] == "guided" and start is None:
+            # Latch the p_random anneal at the first guided phase entry.
+            start = self._p_random_start = epoch
+        oa.recon_p_random = PhaseController._p_random_at(sp["order_options"], epoch, start)
         if phase in ("structure", "joint"):
-            gates = pol["recon"]["gate_sampling"]
+            gates = sp["gate_sampling"]
             osamp = pol["structure"]["order_sampling"]
             ok = model.set_stage_policy("structure", gate_sampling=gates,
                                         order_sampling=osamp)
-            oriented = False
+            oriented = phase == "joint" and recon_policy == "oriented"
             if callable(getattr(model, "set_recon_noise_scale", None)):
-                model.set_recon_noise_scale(None)
+                model.set_recon_noise_scale(sp["oriented"]["noise_scale"] if oriented else None)
             if callable(getattr(pl_module, "set_recon_order_sampling", None)):
-                pl_module.set_recon_order_sampling(False)
+                pl_module.set_recon_order_sampling(oriented, sp["oriented"]["p_anticausal"])
         else:
             sp = pol["phases"].get(phase, pol["phases"]["reconstruct"])
             gates, osamp = sp["gate_sampling"], sp["order_sampling"]
@@ -1657,6 +1710,101 @@ class PhaseController(Callback):
                 pl_module.log("order_noise_scale", float(noise),
                               on_step=False, on_epoch=True)
 
+    def _struct_gate_tau_at(self, epoch: int) -> Optional[float]:
+        """Geometric G_S temperature at ``epoch`` (None = schedule off)."""
+        if self.struct_gate_tau_init is None:
+            return None
+        s, e = self.struct_gate_tau_anneal_start, self.struct_gate_tau_anneal_end
+        frac = 1.0 if e <= s else min(1.0, max(0.0, (epoch - s) / float(e - s)))
+        return self.struct_gate_tau_init * (
+            (self.struct_gate_tau_final / self.struct_gate_tau_init) ** frac)
+
+    def _update_struct_gate_tau(self, epoch: int, pl_module: pl.LightningModule,
+                                log: bool = True) -> None:
+        """Apply the G_S temperature schedule (no-op when off or no G_S)."""
+        tau = self._struct_gate_tau_at(epoch)
+        model = getattr(pl_module, "model", None)
+        oa = getattr(model, "order_attention", lambda: None)() if model else None
+        if tau is None or oa is None or not hasattr(oa, "set_struct_gate_tau"):
+            return
+        oa.set_struct_gate_tau(tau)
+        if log:
+            pl_module.log("struct_gate_tau", float(tau), on_step=False, on_epoch=True)
+
+    def _struct_gate_offset_at(self, epoch: int) -> Optional[float]:
+        """Linear G_S offset at ``epoch`` (None = schedule off)."""
+        if self.struct_gate_offset_init is None:
+            return None
+        s = self._struct_gate_offset_start
+        if s is None or epoch <= s:
+            return self.struct_gate_offset_init
+        n = self.struct_gate_offset_anneal_epochs
+        frac = 1.0 if n <= 0 else min(1.0, (epoch - s) / float(n))
+        return self.struct_gate_offset_init + frac * (
+            self.struct_gate_offset_final - self.struct_gate_offset_init)
+
+    def _update_struct_gate_offset(self, epoch: int, pl_module: pl.LightningModule,
+                                   log: bool = True) -> None:
+        """Apply the G_S offset schedule (no-op when off or no G_S)."""
+        value = self._struct_gate_offset_at(epoch)
+        model = getattr(pl_module, "model", None)
+        oa = getattr(model, "order_attention", lambda: None)() if model else None
+        if value is None or oa is None or not hasattr(oa, "set_struct_gate_offset"):
+            return
+        oa.set_struct_gate_offset(value)
+        if log:
+            pl_module.log("struct_gate_offset", float(value), on_step=False, on_epoch=True)
+
+    def _latch_struct_gate_offset_start(self, epoch: int) -> None:
+        """Pin the offset anneal start at the first structure-phase entry
+        (``struct_gate_offset_anneal_start: on_alternate``); no-op otherwise."""
+        if (self.struct_gate_offset_init is None or not self.struct_gate_offset_on_alternate
+                or self._struct_gate_offset_start is not None):
+            return
+        self._struct_gate_offset_start = int(epoch)
+        logger.info("[adaptive] G_S offset anneal latched: epochs [%d, %d].",
+                    self._struct_gate_offset_start,
+                    self._struct_gate_offset_start + self.struct_gate_offset_anneal_epochs)
+
+    @staticmethod
+    def _p_random_at(options: Dict[str, Any], epoch: int,
+                     start: Optional[int]) -> float:
+        """Guided-order p_random at ``epoch``: linear from p_random to
+        p_random_final over p_random_anneal_epochs after ``start`` (the
+        first guided phase entry; None = not latched -> p_random)."""
+        p0 = float(options.get("p_random", 0.5))
+        if options.get("mode") != "guided" or start is None:
+            return p0
+        p1 = float(options.get("p_random_final", p0))
+        n = int(options.get("p_random_anneal_epochs", 0))
+        frac = 1.0 if n <= 0 else min(1.0, max(0.0, (epoch - start) / float(n)))
+        return p0 + frac * (p1 - p0)
+
+    def _update_p_random(self, epoch: int, pl_module: pl.LightningModule) -> None:
+        """Refresh the guided p_random of the active recon phase (per epoch)."""
+        model = getattr(pl_module, "model", None)
+        oa = getattr(model, "order_attention", lambda: None)() if model else None
+        if oa is None or self.current_phase in ("structure", "joint", None):
+            return
+        sp = self._stage_policy["phases"].get(self.current_phase)
+        if sp is None or sp["order_options"]["mode"] != "guided":
+            return
+        oa.recon_p_random = self._p_random_at(sp["order_options"], epoch,
+                                              self._p_random_start)
+
+    def _reset_struct_gate_logits(self, pl_module: pl.LightningModule) -> None:
+        """Overwrite every G_S logit with ``struct_gate_logit_reset`` (fresh runs)."""
+        if self.struct_gate_logit_reset is None:
+            return
+        model = getattr(pl_module, "model", None)
+        oa = getattr(model, "order_attention", lambda: None)() if model else None
+        p = getattr(oa, "struct_gate_logits", None) if oa is not None else None
+        if p is None:
+            raise ValueError("struct_gate_logit_reset requires a gated G_S.")
+        with torch.no_grad():
+            p.fill_(self.struct_gate_logit_reset)
+        logger.info("[adaptive] G_S logits reset to %.4g.", self.struct_gate_logit_reset)
+
     def _apply_phase(self, trainer: pl.Trainer, pl_module: pl.LightningModule,
                      phase: str, resume: bool = False) -> None:
         """Configure the model / data for ``phase``.
@@ -1767,6 +1915,8 @@ class PhaseController(Callback):
             self._latch_order_tau_start(trainer.current_epoch)
             self._struct_entry_count += 1
         if phase == "structure" and not resume:
+            # G_S offset anneal (struct_gate_offset_anneal_start: on_alternate).
+            self._latch_struct_gate_offset_start(trainer.current_epoch)
             # Deferred guided-BKD ramp (start_epoch: on_structure): Phase 3.
             latch = getattr(getattr(pl_module, "model", None), "set_bkd_guide_start", None)
             if callable(latch) and latch(float(trainer.current_epoch)):
@@ -2267,6 +2417,7 @@ class PhaseController(Callback):
         "_stage_idx", "_stopped", "_base_lambdas", "_struct_entry_count",
         "_joint_recon_best", "_joint_recon_counter",
         "_order_tau_latched", "order_tau_anneal_start", "order_tau_anneal_end",
+        "_struct_gate_offset_start", "_p_random_start",
     )
 
     def state_dict(self) -> Dict[str, Any]:
@@ -2281,8 +2432,13 @@ class PhaseController(Callback):
         # Apply the initial phase after optimizers exist and after the module's
         # own on_fit_start (which honours config freeze flags - left False here).
         restored = getattr(self, "_restored_state", None)
+        # G_S temperature of the starting epoch (also on resume).
+        self._update_struct_gate_tau(int(trainer.current_epoch), pl_module, log=False)
         if restored is None:
+            # Logit reset after the warm start, before the first phase.
+            self._reset_struct_gate_logits(pl_module)
             self._apply_phase(trainer, pl_module, self.start_phase)
+            self._update_struct_gate_offset(int(trainer.current_epoch), pl_module, log=False)
             return
         # Resumed from a checkpoint: re-apply the active phase SETTINGS
         # (freezing, lambdas, split, model stage) WITHOUT the one-off entry
@@ -2291,6 +2447,9 @@ class PhaseController(Callback):
         for key, value in restored.items():
             setattr(self, key, value)
         self._restored_state = None
+        # Schedules latched before the pause: re-apply with the restored latches.
+        self._update_struct_gate_offset(int(trainer.current_epoch), pl_module, log=False)
+        self._update_p_random(int(trainer.current_epoch), pl_module)
 
     def on_train_end(self, trainer: pl.Trainer, pl_module: pl.LightningModule) -> None:
         """Record the last phase when the run ends on the global epoch budget.
@@ -2525,6 +2684,12 @@ class PhaseController(Callback):
 
         # Order-factorized temperature anneal (phase-agnostic, global epoch).
         self._update_order_temperature(trainer, pl_module)
+        # G_S temperature for the NEXT epoch (global epoch, phase-agnostic).
+        self._update_struct_gate_tau(int(trainer.current_epoch) + 1, pl_module)
+        # G_S offset and guided p_random for the NEXT epoch.  A phase
+        # switch below re-applies p_random through _apply_phase.
+        self._update_struct_gate_offset(int(trainer.current_epoch) + 1, pl_module)
+        self._update_p_random(int(trainer.current_epoch) + 1, pl_module)
 
         # BKD anneal progress (run-level mean over all BKD modules; no-op
         # unless the run manages per-phase BKD).

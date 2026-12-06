@@ -170,6 +170,34 @@ class EpochHSICAggregator:
             loss = loss + (L_M - L_M.detach())
         return loss
 
+    def step_paths(self, x: torch.Tensor, r: torch.Tensor,
+                   M: torch.Tensor) -> Dict[str, torch.Tensor]:
+        """Path split of :meth:`step_loss` for order-path surgery.
+
+        Same keys as ``anti_adjacency_loss(surgery=True)``; every value
+        equals the global L, only the gradients differ:
+
+        * ``c_residual``: surrogate (residual path, M not used);
+        * ``c_weight``:   order-mask path with the epoch H frozen;
+        * ``c_path``:     their sum (= :meth:`step_loss` when M has a grad).
+
+        Pairwise test only (the joint test requires a detached mask).
+        """
+        st = self.state
+        if st is None:
+            raise RuntimeError("EpochHSICAggregator.begin was not called.")
+        if self.cfg.test == "joint":
+            raise ValueError("Order-path surgery with aggregation requires test=pairwise.")
+        with torch.no_grad():
+            phi_c = self._src_feats(x, st) - st["mu_x"]
+        sur = surrogate(st["C"], st["coef"], phi_c, self._res_feats(r, st))
+        L = st["L"].to(sur)
+        L_M, _, _ = pairwise_objective(st["H"], st["nu"], M, self.cfg)
+        residual = L + (sur - sur.detach())
+        weight = L + (L_M - L_M.detach())
+        path = L + (sur - sur.detach()) + (L_M - L_M.detach())
+        return {"c_path": path, "c_weight": weight, "c_residual": residual}
+
     @torch.no_grad()
     def stats(self) -> Dict[str, Any]:
         """Detached stats with the keys of ``anti_adjacency_loss``."""

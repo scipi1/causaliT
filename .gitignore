@@ -8,6 +8,7 @@
 
 # Python / pytest auto-generated artifacts
 .pytest_cache/
+.smoke_runs/
 __pycache__/
 *.egg-info/
 

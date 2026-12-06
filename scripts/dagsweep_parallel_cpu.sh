@@ -100,6 +100,17 @@ fi
 echo "[$(date)] Python env: $VIRTUAL_ENV"
 
 # ---------------------------------------------------------------------------
+# PREFLIGHT: check CaPS dependencies before submitting the chain
+# ---------------------------------------------------------------------------
+# dodiscover is not on PyPI; install with
+#   pip install --no-deps git+https://github.com/py-why/dodiscover.git
+echo "[$(date)] Checking CaPS dependencies..."
+python -c "from dodiscover.toporder._base import CAMPruning; import pygam; import causaliT.benchmarks.vendor.caps.caps; print('CaPS deps OK')" || {
+    echo "[$(date)] CaPS dependencies missing - not submitting" >&2
+    exit 1
+}
+
+# ---------------------------------------------------------------------------
 # BUDGET CALIBRATION (optional, once per partition)
 # ---------------------------------------------------------------------------
 # `size_derived.experiment.batch_size` with {rule: activation_budget, C: auto}

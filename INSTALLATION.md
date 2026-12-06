@@ -1,345 +1,142 @@
-# ProT Installation Guide
+# Installing causaliT
 
-## 🎯 Quick Setup (5 minutes)
+## Dependency policy
 
-### The Problem We're Solving
-After restructuring, running `python proT/training/trainer.py` causes:
-```
-ModuleNotFoundError: No module named 'proT'
-```
+`pyproject.toml` is the source of truth for direct dependencies and optional
+features. `requirements.txt` delegates to an editable install, not a second list.
+Python 3.11+ is required by this dependency baseline. Euler's launchers use
+Python 3.11.6; the current local environment uses Python 3.13.
 
-### The Solution
-Install proT as an **editable package** in your environment. This creates a link so Python can find `proT` from anywhere.
+Core versions preserve the previous pins, with matplotlib added from the local
+environment. Newly pinned optional tools also use local versions. These choices
+are not a claim of validated compatibility on every platform.
 
----
+The original requirements are preserved in `requirements/legacy-environment.txt`
+for reference only. Do not install that snapshot: it contains an obsolete `proT`
+self-dependency and platform-specific CUDA builds.
 
-## 📦 Local Setup (Windows)
+## 1. Create a fresh environment
 
-### Step 1: Activate Your Virtual Environment
+Run commands from the repository root. Do not copy a Windows virtual environment
+to Linux or modify an environment used by an active training job.
+
+Windows PowerShell (with Python 3.13 installed):
+
 ```powershell
-# Navigate to project root
-cd C:\Users\ScipioneFrancesco\Documents\Projects\causaliT
-
-# Activate venv
-.\venv\Scripts\activate
+py -3.13 -m venv .venv
+.\.venv\Scripts\Activate.ps1
+python -m pip install --upgrade pip
 ```
 
-### Step 2: Install ProT in Editable Mode
-```powershell
-pip install -e .
-```
-
-### Step 3: Verify Installation
-```powershell
-python -c "from proT.core import ProT; print('✅ Success!')"
-```
-
-**That's it!** You only need to do this once per virtual environment.
-
----
-
-## 🖥️ Cluster Setup (Linux)
-
-### Step 1: SSH and Activate Environment
-```bash
-# SSH to cluster
-ssh username@cluster.address
-
-# Navigate to project
-cd /scratch/username/causaliT  # or wherever your project is
-
-# Activate your venv
-source /path/to/your/venv/bin/activate
-```
-
-### Step 2: Install ProT in Editable Mode
-```bash
-pip install -e .
-```
-
-### Step 3: Verify Installation
-```bash
-python -c "from proT.core import ProT; print('✅ Success!')"
-```
-
-**Done!** Repeat for each cluster node/environment where you need proT.
-
----
-
-## 🎮 Toy Tutorial: "Hello From Anywhere!"
-
-### Create a Test Script Anywhere
-
-**On Local (in any directory):**
-```powershell
-# Create test script in your Documents folder
-cd ~/Documents
-New-Item test_prot.py
-```
-
-**On Cluster (e.g., from $HOME):**
-```bash
-# Create test script in $HOME
-cd ~
-nano test_prot.py
-```
-
-### Add This Code:
-```python
-# test_prot.py
-from proT.core import ProT
-from proT.training import TransformerForecaster
-from proT.training.callbacks import BestCheckpointCallback
-
-print("✅ All imports successful!")
-print(f"✅ ProT model class: {ProT}")
-print(f"✅ TransformerForecaster class: {TransformerForecaster}")
-print(f"✅ Callback class: {BestCheckpointCallback}")
-print("\n🎉 You can now import proT from ANY directory!")
-```
-
-### Run It:
-```bash
-python test_prot.py
-```
-
-**Expected Output:**
-```
-✅ All imports successful!
-✅ ProT model class: <class 'proT.core.model.ProT'>
-✅ TransformerForecaster class: <class 'proT.training.forecasters.transformer_forecaster.TransformerForecaster'>
-✅ Callback class: <class 'proT.training.callbacks.training_callbacks.BestCheckpointCallback'>
-
-🎉 You can now import proT from ANY directory!
-```
-
----
-
-## 🎯 Real-World Usage Examples
-
-### Example 1: Run Trainer Directly
-```bash
-# From anywhere (even $HOME on cluster)
-python /path/to/causaliT/proT/training/trainer.py
-```
-
-### Example 2: Import in Your Scripts
-```python
-# In any Python script, any directory
-from proT.core import ProT
-from proT.training import TransformerForecaster, ProcessDataModule
-from proT.training.callbacks import BestCheckpointCallback
-
-# Use them as normal
-model = TransformerForecaster(config)
-```
-
-### Example 3: SLURM Job Script
-```bash
-#!/bin/bash
-#SBATCH --job-name=prot_train
-#SBATCH --time=24:00:00
-
-# Activate venv (which has proT installed with pip install -e .)
-source /home/username/venv/bin/activate
-
-# Run from anywhere - imports will work!
-cd $HOME
-python /scratch/username/causaliT/proT/training/trainer.py \
-    --exp_id my_experiment \
-    --cluster True
-```
-
----
-
-## ❓ FAQ
-
-### Q: Do I need to reinstall after changing code?
-**A: NO!** That's what "editable" means. All changes are live immediately.
-
-### Q: What if I have multiple virtual environments?
-**A: Run `pip install -e .` in each venv** where you want to use proT.
-
-### Q: What actually happens during installation?
-**A:** Pip creates a tiny link file in your venv's `site-packages/` pointing to your project. No code is copied.
-
-### Q: How do I uninstall?
-**A:** `pip uninstall proT` removes the link (your code stays intact).
-
-### Q: Does this work with Jupyter notebooks?
-**A: Yes!** Once installed in the venv:
-```python
-# In any notebook
-from proT.core import ProT  # Works!
-```
-
----
-
-## 🐛 Troubleshooting
-
-### Issue: Still get ModuleNotFoundError
-**Solution:** Make sure you're using the correct Python environment:
-```bash
-# Check which Python
-which python  # or: where python on Windows
-
-# Should point to your venv's Python
-# If not, activate venv again
-```
-
-### Issue: "pip: command not found"
-**Solution:** Your venv might not be activated:
-```bash
-# Linux/Mac
-source /path/to/venv/bin/activate
-
-# Windows
-.\venv\Scripts\activate
-```
-
-### Issue: Permission denied on cluster
-**Solution:** Make sure you have write access to the project directory and venv:
-```bash
-# Check permissions
-ls -la /path/to/causaliT
-
-# If needed, use --user flag (not recommended but works)
-pip install -e . --user
-```
-
----
-
-## 📋 What Changed?
-
-### Before (with sys.path.append):
-```python
-# Every file needed this:
-import sys
-from os.path import dirname, abspath
-ROOT_DIR = dirname(dirname(dirname(abspath(__file__))))
-sys.path.append(ROOT_DIR)
-
-from proT.core import ProT  # Then this worked
-```
-
-**Problems:**
-- ❌ Repetitive code in every file
-- ❌ Breaks when running from different directories
-- ❌ Hard to maintain ROOT_DIR path
-- ❌ Doesn't work well on clusters
-
-### After (with pip install -e .):
-```python
-# Just import directly:
-from proT.core import ProT  # Works from anywhere!
-```
-
-**Benefits:**
-- ✅ Clean code (no sys.path hacks)
-- ✅ Works from ANY directory
-- ✅ Industry standard approach
-- ✅ IDE autocomplete works perfectly
-- ✅ Cluster-friendly
-
----
-
-## 🎉 Summary
-
-1. **One-time setup:** Run `pip install -e .` in each environment
-2. **Done!** Now you can:
-   - Import proT from anywhere
-   - Run scripts from any directory
-   - No more sys.path.append needed
-   - Works identically on local and cluster
-
-**Questions?** Check the FAQ above or refer to `proT/README_RESTRUCTURE.md` for more details about the project structure.
-
----
-
-## 📁 Using Project Paths
-
-### The Problem
-After removing `sys.path.append`, you might wonder: "How do I reference `data/` and `experiments/` directories?"
-
-### The Solution: `proT.paths`
-
-We've created a centralized paths module that defines all standard directories:
-
-```python
-# Import paths anywhere in your code
-from proT.paths import ROOT_DIR, DATA_DIR, EXPERIMENTS_DIR, LOGS_DIR
-
-# Use them with pathlib (modern Python):
-data_file = DATA_DIR / "example" / "ds.npz"
-config_file = EXPERIMENTS_DIR / "example" / "config.yaml"
-
-# Or convert to string for compatibility:
-data_dir_str = str(DATA_DIR)
-```
-
-### Available Paths
-
-```python
-from proT.paths import (
-    ROOT_DIR,          # Project root (causaliT/)
-    DATA_DIR,          # data/
-    EXPERIMENTS_DIR,   # experiments/
-    LOGS_DIR,          # logs/
-    CONFIG_DIR,        # proT/config/
-)
-```
-
-### Quick Import from proT
-
-For convenience, paths are also exported from the main package:
-
-```python
-# Short version - import from proT directly
-from proT import ROOT_DIR, DATA_DIR, EXPERIMENTS_DIR
-
-# Also works
-import proT
-data_path = proT.DATA_DIR / "example"
-```
-
-### Example Usage
-
-**Before (with ROOT_DIR calculation):**
-```python
-from os.path import dirname, abspath, join
-ROOT_DIR = dirname(dirname(dirname(abspath(__file__))))
-data_dir = join(ROOT_DIR, "data", "input")
-exp_dir = join(ROOT_DIR, "experiments", "example")
-```
-
-**After (with proT.paths):**
-```python
-from proT.paths import DATA_DIR, EXPERIMENTS_DIR
-
-data_dir = DATA_DIR / "input"
-exp_dir = EXPERIMENTS_DIR / "example"
-```
-
-### Advanced: Environment Variable Override
-
-For cluster flexibility, you can override paths with environment variables:
+Linux (select an installed Python 3.11+ interpreter):
 
 ```bash
-# On cluster, set custom paths
-export PROT_ROOT=/scratch/username/causaliT
-export PROT_DATA=/fast_storage/data
-
-# Now Python will use these paths
-python my_script.py
+python3 -m venv .venv
+source .venv/bin/activate
+python -m pip install --upgrade pip
 ```
 
-In Python, the paths automatically pick up these overrides:
-```python
-from proT.paths import ROOT_DIR, DATA_DIR
-# These now point to your custom locations!
+On Euler, first follow the module setup in `scripts/euler_instructions.txt`.
+Use a separate environment to test this baseline. Existing launchers retain
+ their original environment paths and Slurm settings.
+
+## 2. Select the PyTorch build
+
+Install PyTorch first to make CPU/CUDA selection explicit. The project requires
+2.9.0 without a CUDA suffix; a matching build such as 2.9.0+cu126 satisfies it.
+
+CPU-only:
+
+```bash
+python -m pip install torch==2.9.0 --index-url https://download.pytorch.org/whl/cpu
 ```
 
-This is useful when:
-- Data is on fast/scratch storage
-- Running on different clusters with different mount points
-- Testing with different data locations
+CUDA 12.6 (matching the previous local requirements):
+
+```bash
+python -m pip install torch==2.9.0 --index-url https://download.pytorch.org/whl/cu126
+```
+
+Choose only one. CUDA requires a compatible NVIDIA GPU and host driver. Check
+`nvidia-smi` inside the GPU allocation. A cluster CUDA module alone does not
+prove compatibility; other GPU architectures may need a different build.
+
+`torchvision` is not a direct project dependency. If already installed, keep it
+compatible with torch (the previous pair was torch 2.9.0 and torchvision 0.24.0).
+A broken optional torchvision installation can also break torchmetrics imports.
+
+## 3. Install the project and selected features
+
+Core training and evaluation:
+
+```bash
+python -m pip install -e .
+```
+
+Equivalent: `python -m pip install -r requirements.txt`.
+Editable installation now installs declared dependencies. Source edits take
+effect immediately; changes to dependencies require reinstalling.
+
+Optional extras can be combined:
+
+```bash
+python -m pip install -e ".[data,sweeps,notebooks,dev]"
+```
+
+| Extra | Purpose |
+| --- | --- |
+| `data` | Synthetic SCM generation, symbolic functions, graph rendering |
+| `sweeps` | Optuna optimization workflows |
+| `notebooks` | Notebook kernel and seaborn; use an existing notebook frontend |
+| `cloud` | S3 evaluation helpers using boto3 |
+| `benchmarks` | Standard-index baseline packages and optional graph metrics |
+| `dev` | Pytest |
+
+Graph rendering also requires the Graphviz system executable (`dot`) on PATH;
+the Python package does not install it. Keep datasets, configs, and results in
+the source checkout or explicitly configured paths. This cleanup does not change
+runtime paths or legacy `PROT_*` variables. Not all CLI paths honor those
+variables, so do not assume a global override.
+
+### Benchmarks need additional setup
+
+```bash
+python -m pip install -e ".[data,benchmarks]"
+python -m causaliT.benchmarks.cli list
+```
+
+This extra does not install all external methods. LiNGAM, semopy, CausalDisco,
+dodiscover, and DAGuerreotype require special installation/build steps; follow
+`docs/documentation/BENCHMARKS.md`. Some documented `--no-deps` workarounds bypass
+incompatible upstream metadata and need manual validation. Use a separate
+environment for those experiments. Benchmark extras include unpinned packages;
+they are not a reproducibility lock.
+
+## 4. Verify before training
+
+```bash
+python -m pip check
+python -c "import causaliT, torch; print('PyTorch:', torch.__version__); print('CUDA:', torch.version.cuda); print('GPU available:', torch.cuda.is_available())"
+python -m causaliT.cli --help
+```
+
+On Euler, check GPU availability inside a GPU allocation. On CPU machines,
+`GPU available: False` is expected. With the `dev` extra installed:
+
+```bash
+python -m pytest tests/test_packaging.py -q
+```
+
+Use existing experiment configurations and launchers for training. On a Runpod
+Pod, run Python directly unless you deliberately configure a scheduler. No
+Docker configuration is included in this cleanup.
+
+## Reproducible environments
+
+Direct pins do not lock transitive dependencies or ensure identical resolution
+on Windows, Euler, and Runpod. After validating a fresh environment on each
+target, record Python version, GPU/driver information, and `python -m pip freeze`
+with the run provenance. Review local paths before sharing snapshots. Do not
+replace the canonical dependency definition with a workstation freeze.
+Fresh Linux/GPU validation is required before treating this baseline as a
+supported deployment lock.

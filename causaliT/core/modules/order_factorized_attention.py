@@ -35,8 +35,10 @@ prob.detach()``.  Eval: ``(pi_S > thr) * M_hard`` with the noiseless order
 Stage policy (``set_stage_policy(stage, gate_sampling, order_sampling)``):
 
 * ``stage="recon"``: ``A = G_R * E_R``, ``E_R`` = recon order mask
-  (``none`` | ``hard`` | ``soft`` | ``oriented`` | ``random``), never trained
-  here. Random uses a uniform order independent of scores and bypasses BKD.
+  (``none`` | ``hard`` | ``soft`` | ``oriented`` | ``random`` | ``guided``),
+  never trained here. Random uses a uniform order independent of scores.
+  Guided mixes uniform and learned hard orders with phase-local recon_p_random;
+  evaluation uses the noiseless learned order. Random and guided bypass BKD.
 * ``stage="structure"``: ``A = G_R.detach() * E`` with ``E`` the structural
   edge per ``order_sampling``: ``soft`` (= prob), ``hard_st`` (sampled,
   straight-through), ``hard`` (sampled, detached) or ``none`` (= pi_S).
@@ -100,7 +102,7 @@ _COMBINE = ("soft", "hard")
 # Order sampling per stage.  "oriented" is the hard order with a dedicated
 # Gumbel scale and a per-step orientation (driven by trainer / forecaster).
 _ORDER_SAMPLING = {
-    "recon": ("none", "hard", "soft", "oriented", "random"),
+    "recon": ("none", "hard", "soft", "oriented", "random", "guided"),
     "structure": ("soft", "hard", "hard_st", "none"),
 }
 _ORIENTATIONS = ("causal", "anticausal")
@@ -276,6 +278,12 @@ class OrderFactorizedSelfAttention(BKDMixin, nn.Module):
         self._l0_offset = float(self.beta * math.log(-self.gamma / self.zeta))
         # Deterministic existence offset (plain attribute, as in GSA).
         self.edge_offset = 0.0
+        # G_S temperature: pi_S = sigmoid((logit - l0_offset) / tau_S).
+        # 1.0 = untempered gate; annealed by the adaptive trainer.
+        self.struct_gate_tau = 1.0
+        # G_S offset: pi_S = sigmoid((logit - l0_offset - offset) / tau_S).
+        # 0.0 = no shift; negative opens the gate (adaptive-trainer anneal).
+        self.struct_gate_offset = 0.0
 
         self.noise_scale = float(order_noise_scale)
         # Sinkhorn temperature: plain float, or learnable log tau clamped to
@@ -352,6 +360,8 @@ class OrderFactorizedSelfAttention(BKDMixin, nn.Module):
         # Gumbel scale of the APPLIED hard order in recon forwards
         # (None = use noise_scale; see set_recon_noise_scale).
         self.recon_noise_scale: Optional[float] = None
+        self.recon_p_random = 0.5
+        self.last_recon_random = False
         self._noise: Optional[Dict[str, torch.Tensor]] = None
         # Epoch hard order (aggregate_minibatches): detached permutation used
         # instead of this step's hard sample in TRAINING forwards; the relaxed
@@ -422,7 +432,8 @@ class OrderFactorizedSelfAttention(BKDMixin, nn.Module):
         zero diagonal.  The ONLY architecture-specific quantity of the edge:
 
         * none: 1 off the diagonal (edge = full DAG of the order);
-        * gated: symmetric ``sigmoid(logits - l0_offset)``;
+        * gated: symmetric ``sigmoid((logits - l0_offset - struct_gate_offset)
+          / struct_gate_tau)``;
         * directional_free: ``D`` with ``D + D^T = 1`` (annealed from 1 by
           ``selector_transition_m``).
         """
@@ -433,7 +444,9 @@ class OrderFactorizedSelfAttention(BKDMixin, nn.Module):
             return off
         if self.directional_free:
             return self.effective_directional_gate()
-        return torch.sigmoid(self._struct_logits() - self._l0_offset) * off
+        return torch.sigmoid(
+            (self._struct_logits() - self._l0_offset - self.struct_gate_offset)
+            / self.struct_gate_tau) * off
 
     def _combine_edge(self, pi_S, M, M_hard, noise):
         """Sampled edge of a TRAINING structural forward (source -> target).
@@ -569,6 +582,19 @@ class OrderFactorizedSelfAttention(BKDMixin, nn.Module):
             raise ValueError(f"orientation must be one of {_ORIENTATIONS}, got {mode!r}.")
         self.orientation = mode
 
+    def set_struct_gate_tau(self, value: float) -> None:
+        """Set the gated G_S temperature (> 0; 1.0 = untempered)."""
+        if value <= 0.0:
+            raise ValueError(f"struct_gate_tau must be > 0, got {value}.")
+        self.struct_gate_tau = float(value)
+
+    def set_struct_gate_offset(self, value: float) -> None:
+        """Set the gated G_S logit offset (subtracted from the logits)."""
+        value = float(value)
+        if not math.isfinite(value):
+            raise ValueError(f"struct_gate_offset must be finite, got {value}.")
+        self.struct_gate_offset = value
+
     def set_edge_offset(self, value: float) -> None:
         """Set the deterministic existence offset (adaptive-trainer drift)."""
         self.edge_offset = float(value)
@@ -592,6 +618,8 @@ class OrderFactorizedSelfAttention(BKDMixin, nn.Module):
             "bern": _u(),
             "edge": _u(),       # edge draw of the G_S x order combination
         }
+        # Separate draw, independent of the permutation; reused within a step.
+        self._noise["recon_choice"] = torch.rand((), generator=generator).item()
 
     def sample_epoch_order(self) -> torch.Tensor:
         """Hard permutation of the CURRENT noise (draw it first via resample)."""
@@ -797,6 +825,10 @@ class OrderFactorizedSelfAttention(BKDMixin, nn.Module):
             # Recon forwards never train the order or G_S.
             if osamp == "random":
                 E = self.random_reconstruction_mask()
+            elif osamp == "guided":
+                self.last_recon_random = bool(
+                    self.training and noise["recon_choice"] < self.recon_p_random)
+                E = self.random_reconstruction_mask() if self.last_recon_random else M_hard
             elif osamp == "soft":
                 E = M.detach()
             elif osamp in ("hard", "oriented"):
@@ -818,7 +850,7 @@ class OrderFactorizedSelfAttention(BKDMixin, nn.Module):
         # Batch-key dropout: reconstruction forwards only.  The structural
         # forward realises its own key subset (the edge).
         keep = None
-        if not is_struct and osamp != "random":
+        if not is_struct and osamp not in ("random", "guided"):
             if self.bkd_guide is not None and float(self.bkd_guide_frac) > 0.0:
                 # Guide follows the combination: soft -> pi_S * M, hard ->
                 # the step's sampled edge.  Child <- parent per orientation.

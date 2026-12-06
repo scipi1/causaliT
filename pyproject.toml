@@ -1,0 +1,50 @@
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "causaliT"
+version = "0.1.0"
+description = "Causal Process Transformer for sequence prediction"
+readme = "README.md"
+requires-python = ">=3.11"
+# Preserve the previous numerical baseline; CUDA build selection is separate.
+dependencies = [
+    "click==8.1.8",
+    "matplotlib==3.10.8",
+    "networkx==3.5",
+    "numpy==2.3.4",
+    "omegaconf==2.3.0",
+    "pandas==2.3.3",
+    "pytorch-lightning==2.5.5",
+    "PyYAML==6.0.3",
+    "scikit-learn==1.7.2",
+    "scipy==1.16.2",
+    "torch==2.9.0",
+    "torchmetrics==1.0.3",
+    "tqdm==4.67.1",
+]
+
+[project.optional-dependencies]
+data = ["graphviz==0.21", "sympy==1.14.0"]
+sweeps = ["optuna==4.8.0"]
+notebooks = ["ipykernel==7.4.0", "seaborn==0.13.2"]
+cloud = ["boto3==1.42.25"]
+# Standard-index subset; other methods require manual setup.
+benchmarks = [
+    "causal-learn==0.1.4.8",
+    "dagma==1.1.1",
+    "gadjid==0.1.0",
+    "jax[cpu]",
+    "pygam",
+    "psy",
+    "numdifftools",
+    "statsmodels==0.14.6",
+    "graphviz==0.21",
+]
+dev = ["pytest==9.0.2"]
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["causaliT", "causaliT.*", "scm_ds", "scm_ds.*"]
+namespaces = false

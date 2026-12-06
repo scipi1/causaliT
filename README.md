@@ -13,7 +13,10 @@ cd causaliT
 pip install -e .
 ```
 
-See [INSTALLATION.md](INSTALLATION.md) for detailed setup instructions.
+Requires Python 3.11+. Select the CPU/CUDA PyTorch build before installation.
+Dependencies are declared in `pyproject.toml`; optional extras separate data
+generation, sweeps, notebooks, cloud tools, benchmarks, and development tools.
+See [INSTALLATION.md](INSTALLATION.md) for setup and validation instructions.
 
 ## Quick Start
 

@@ -29,10 +29,12 @@ def forward_policy(model, structural, order_sampling='soft'):
                     else order_sampling) if structural else 'none'
         if not structural and getattr(model, 'random_reconstruction_order', False):
             sampling = 'random'
+        if not structural:
+            sampling = getattr(model, 'reconstruction_order_sampling', sampling)
         oa.set_stage_policy('structure' if structural else 'recon',
                             order_sampling=sampling)
         for m, _, _ in states:
-            m.set_bkd_phase_active(not structural and sampling != 'random')
+            m.set_bkd_phase_active(not structural and sampling not in ('random', 'guided'))
         yield
     finally:
         oa.restore_policy(policy)
