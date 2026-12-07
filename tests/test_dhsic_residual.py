@@ -231,8 +231,6 @@ def _config(hsic_objective, lambda_recon=1.0):
             "hsic_sigma": 1.0, "hsic_adaptive_bandwidth": True,
             "hsic_mode": "biased", "nhsic_epsilon": 0.01,
             "hsic_kernel_source": "rbf",
-            "freeze_structural_params": False,
-            "freeze_reconstruction_params": False,
         },
     }
 

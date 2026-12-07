@@ -13,7 +13,7 @@ N, B = 4, 64
 _TR = {
     "order_loss": {"enabled": True, "transform": "linear"},
     "anti_adjacency_null": "per_pair", "anti_adjacency_nd": "hard",
-    "anti_adjacency_aggregation": "row_max_rest", "detach_order_mask": True,
+    "anti_adjacency_aggregation": "row_max_rest",
 }
 
 

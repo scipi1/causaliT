@@ -186,6 +186,7 @@ logger = logging.getLogger(__name__)
 
 
 from causaliT.training.forecaster_utils.metric_levels import apply_level_flags
+from causaliT.training.core import gradient_flow as gflow
 
 
 class AttentionSelectorForecaster(pl.LightningModule):
@@ -216,6 +217,10 @@ class AttentionSelectorForecaster(pl.LightningModule):
         # Kept for lazily loaded ground-truth artifacts (oracle combined mask,
         # oracle_shd GT buffer); None on the checkpoint-loading path.
         self._data_dir = data_dir
+
+        # Removed gradient-flow keys raise with their replacement
+        # (training.gradient_flow) before anything is built.
+        gflow.reject_legacy_keys(config)
 
         # Build model.  The selector options (which parameters exist) come
         # from adaptive_training.{recon,structure}.gate_opt.
@@ -1207,6 +1212,20 @@ class AttentionSelectorForecaster(pl.LightningModule):
                     "to the reconstruction group.", len(sel_ids))
             self._structural_params = structural_params
             self._reconstruction_params = reconstruction_params
+            # training.gradient_flow.fixed: drop the fixed parameters from
+            # both routing groups (never in a phase's trainable set).  Parsed
+            # here as well because _resolve_order_config runs later.
+            self.gradient_flow_base = gflow.resolve_training(config["training"])
+            self.gradient_flow = self.gradient_flow_base
+            fixed = self.fixed_param_ids()
+            if fixed:
+                self.apply_fixed()
+                self._structural_params = [p for p in structural_params
+                                           if id(p) not in fixed]
+                self._reconstruction_params = [p for p in reconstruction_params
+                                               if id(p) not in fixed]
+                logger.info("gradient_flow.fixed: %d tensors set non-trainable (%s).",
+                            len(fixed), sorted(self.gradient_flow.fixed))
         elif self._order_selector:
             raise ValueError(
                 "self_attention_type='OrderFactorizedSelfAttention' requires "
@@ -1623,19 +1642,10 @@ class AttentionSelectorForecaster(pl.LightningModule):
             )
 
         # ----------------------------------------------------------------
-        # Parameter freezing for alternating structure/reconstruct phases
-        # Set by the training config (config['training']['freeze_*_params']).
-        # Requires use_gradient_routing=True; otherwise the config loader
-        # falls back to loss-level gating and leaves these False.
-        # Applied in on_fit_start so that warm-started weights can be loaded
-        # first and frozen second (requires_grad is not saved in checkpoints).
+        # Fixed (never trainable) groups: training.gradient_flow.fixed.
+        # Applied in __init__ (below, after routing) and re-asserted in
+        # on_fit_start (requires_grad is not saved in checkpoints).
         # ----------------------------------------------------------------
-        self.freeze_structural_params = bool(
-            config["training"].get("freeze_structural_params", False)
-        )
-        self.freeze_reconstruction_params = bool(
-            config["training"].get("freeze_reconstruction_params", False)
-        )
 
         # ----------------------------------------------------------------
         # Oracle mode
@@ -3696,7 +3706,7 @@ class AttentionSelectorForecaster(pl.LightningModule):
         # getattr chain: unit tests drive this method on a bare namespace.
         oa_get = getattr(getattr(self, "model", None), "order_attention", None)
         oa = oa_get() if callable(oa_get) else None
-        if oa is not None and not oa.detach_exclusion:
+        if oa is not None and getattr(oa, "exclusion_attached", False):
             desc = oa.soft_descendant_scores()
             mask = 1.0 - desc
             if self.hsic_descendant_exclude_self:
@@ -4829,62 +4839,45 @@ class AttentionSelectorForecaster(pl.LightningModule):
             self._unrolled_step_count = 0
         self.structural_grad = mode
 
-    @staticmethod
-    def _parse_path_surgery(value, where: str) -> str:
-        """Normalize a path-surgery setting: bool (legacy, true =
-        protect_weight) or one of ``PATH_SURGERY_RULES``."""
-        from causaliT.training.forecaster_utils.order_path_training import PATH_SURGERY_RULES
-        if value is None or value is False:
-            return 'off'
-        if value is True:
-            return 'protect_weight'
-        value = str(value)
-        if value not in PATH_SURGERY_RULES:
-            raise ValueError(f'{where} must be a bool or one of {PATH_SURGERY_RULES}, '
-                             f'got {value!r}.')
-        return value
+    def set_gradient_flow(self, cfg: "gflow.GradientFlowConfig") -> None:
+        """Install a resolved gradient flow (training level at build, then
+        once per phase by the adaptive trainer).
 
-    def _validate_order_path_mode(self, weight_path: bool, rule: str) -> None:
-        """Check an order-path mode (weight path on/off, surgery rule).
-
-        Shared by the startup parse and set_order_path_mode, so a per-phase
-        switch is held to the same requirements as the training-level value.
+        The ``(group, computation)`` cuts go to the order block, the ONLY
+        place they are applied; ``path_combine`` drives the order-path
+        combination of the structural backward.  Validation is shared by
+        every caller, so a phase is held to the same rules as the training
+        level.  ``fixed`` / ``all`` are applied by ``requires_grad``.
         """
         aa = self.anti_adjacency
-        if rule != 'off' and (not getattr(self, 'separate_structure_forward', False)
-                              or not weight_path or aa.detach_c):
-            raise ValueError('Path surgery requires separate forwards and both C paths '
-                             'active (weight path on, detach_c_residuals false).')
-        if (weight_path and getattr(self, 'aggregate_minibatches', False)
-                and aa.test == 'joint'):
-            raise ValueError('aggregate_minibatches with test=joint requires '
-                             'the weight path off (detach_order_mask=true).')
-
-    def set_order_path_mode(self, weight_path: bool, surgery) -> None:
-        """Switch the order weight path and its surgery at runtime.
-
-        Called by the adaptive trainer on entry to a structure-training
-        phase.  ``weight_path``: the order loss differentiates through the
-        order mask M (test set); False detaches M (= detach_order_mask).
-        ``surgery``: off | protect_weight | and (bool accepted, see
-        _parse_path_surgery); combines the weight- and residual-path
-        gradients of the order scores.  Not supported with the anti-causal
-        order loss (fixed coupled surgery).
-        """
-        import dataclasses
-        weight_path = bool(weight_path)
-        rule = self._parse_path_surgery(surgery, 'path_surgery')
-        aa = self.anti_adjacency
-        if aa.anticausal:
-            raise ValueError('Per-stage weight_path / path_surgery is not supported '
-                             'with training.order_loss.anticausal.')
-        self._validate_order_path_mode(weight_path, rule)
-        if (weight_path, rule) != (not aa.detach_order_mask, self.order_path_rule):
-            logger.info('order path mode switched: weight_path %s -> %s, surgery %s -> %s',
-                        not aa.detach_order_mask, weight_path, self.order_path_rule, rule)
-        self.anti_adjacency = dataclasses.replace(aa, detach_order_mask=not weight_path)
+        rule = cfg.path_combine
+        weight_live = not cfg.cut("order_scores", "order_loss.weight")
+        residual_live = not cfg.cut("order_scores", "structural_forward")
+        if aa.anticausal and rule != "protect_weight":
+            raise ValueError("training.order_loss.anticausal requires "
+                             "gradient_flow.path_combine: protect_weight (got "
+                             f"{rule!r}).")
+        if rule != "off" and (not getattr(self, "separate_structure_forward", False)
+                              or not (weight_live and residual_live)):
+            raise ValueError(
+                f"gradient_flow.path_combine: {rule} combines the weight and residual "
+                "paths of order_scores: it requires separate structural forwards and "
+                "neither order_loss.weight nor structural_forward detached for "
+                "order_scores.")
+        if (weight_live and getattr(self, "aggregate_minibatches", False)
+                and aa.test == "joint"):
+            raise ValueError("aggregate_minibatches with anti_adjacency_test=joint "
+                             "requires gradient_flow.detach: {order_scores: "
+                             "[order_loss.weight]}.")
+        prev = getattr(self, "gradient_flow", None)
+        if prev is not None and prev != cfg:
+            logger.info("gradient flow switched: %s -> %s", prev.describe(), cfg.describe())
+        self.gradient_flow = cfg
         self.order_path_rule = rule
-        self.order_path_surgery = rule != 'off'
+        self.order_path_surgery = rule != "off"
+        oa = self.model.order_attention() if hasattr(self.model, "order_attention") else None
+        if oa is not None:
+            oa.set_detach_plan(cfg.model_cuts())
 
     def set_joint_structure_loader(self, loader) -> None:
         """Install (or clear with None) the structure-split side loader of the
@@ -4960,6 +4953,29 @@ class AttentionSelectorForecaster(pl.LightningModule):
         """Start a new diagnostic history at a training phase boundary."""
         self._structural_dynamics = None
         self._structural_dynamics_pending = None
+        monitor = getattr(self, "_dead_grad_monitor", None)
+        if monitor is not None:
+            monitor.reset()
+
+    def _check_dead_gradients(self) -> None:
+        """Hard error when a trainable cuttable group (order_scores,
+        struct_gate) has an exactly-zero gradient over the entries the model
+        reads for K consecutive structural steps (gradient_flow runtime
+        check).  Only runs while the group is trainable and an order loss
+        or L0 can reach it."""
+        oa = self.model.order_attention() if hasattr(self.model, "order_attention") else None
+        if oa is None or not getattr(self, "separate_structure_forward", False):
+            return
+        named = []
+        for group in ("order_scores", "struct_gate"):
+            for name, p in gflow.group_params(self.model, group):
+                if p.requires_grad and name.endswith(("order_scores", "struct_gate_logits")):
+                    named.append((group, name, p))
+        if not named:
+            return
+        if getattr(self, "_dead_grad_monitor", None) is None:
+            self._dead_grad_monitor = gflow.DeadGradientMonitor()
+        self._dead_grad_monitor.observe(named, phase=str(getattr(self, "_phase_name", "?")))
 
     def _structural_dynamics_before(self):
         """Observe only the structural backward, before recon grads are restored."""
@@ -5080,6 +5096,7 @@ class AttentionSelectorForecaster(pl.LightningModule):
                 self._structural_backward(loss_structural)
 
             dynamics, dynamics_params = self._structural_dynamics_before()
+            self._check_dead_gradients()
 
             # Restore recon grads on reconstruction params
             # Reconstruction params WITHOUT a recon gradient must not keep a
@@ -5481,29 +5498,19 @@ class AttentionSelectorForecaster(pl.LightningModule):
             self.model.structure_order_sampling = str(
                 self.config.get('adaptive_training', {}).get(
                     'structure', {}).get('order_sampling', 'soft'))
-        # training.order_path_surgery: bool (legacy, true = protect_weight)
-        # or a rule name (off | protect_weight | and).  order_path_surgery is
-        # the on/off switch read by the backward; order_path_rule the rule.
-        self.order_path_rule = self._parse_path_surgery(
-            tr.get('order_path_surgery', False), 'training.order_path_surgery')
-        self.order_path_surgery = self.order_path_rule != 'off'
-        # order_loss.anticausal couples the anti-causal machinery: dual
-        # regressors (built by the model from the same flag), anti-causal
-        # surgery and order path surgery.  None of them is configurable alone.
+        # Gradient flow (training.gradient_flow): the single source of the
+        # fixed groups, the per-computation cuts and the path combination.
+        # order_loss.anticausal couples the anti-causal machinery (dual
+        # regressors + anti-causal surgery); it requires the protect_weight
+        # combination, which must be stated explicitly (no silent override).
         self.order_anticausal_surgery = aa.anticausal
-        if aa.anticausal:
-            if 'order_path_surgery' in tr and not tr['order_path_surgery']:
-                raise ValueError('training.order_loss.anticausal requires '
-                                 'order_path_surgery (enabled automatically; remove '
-                                 'order_path_surgery: false).')
-            if self.order_path_rule == 'and':
-                raise ValueError('order_path_surgery: and is not supported with '
-                                 'training.order_loss.anticausal.')
-            self.order_path_surgery = True
-            self.order_path_rule = 'protect_weight'
-            if not getattr(self.model, 'dual_order_regressors', False):
-                raise ValueError('training.order_loss.anticausal requires the dual '
-                                 'anti-causal regressors (model built without them).')
+        # gradient_flow_base: the training level (phases resolve against it);
+        # gradient_flow: the flow currently installed (set_gradient_flow).
+        self.gradient_flow_base = gflow.resolve_training(tr)
+        self.gradient_flow = self.gradient_flow_base
+        if aa.anticausal and not getattr(self.model, 'dual_order_regressors', False):
+            raise ValueError('training.order_loss.anticausal requires the dual '
+                             'anti-causal regressors (model built without them).')
         if self.separate_structure_forward:
             if (not tr.get('use_gradient_routing', False)
                     or not tr.get('hsic_cross_fit', False)
@@ -5515,9 +5522,9 @@ class AttentionSelectorForecaster(pl.LightningModule):
                 raise ValueError('hsic_unrolled with separate forwards requires '
                                  'order_loss.anticausal: false.')
         self.aggregate_minibatches = bool(tr.get('aggregate_minibatches', False))
-        # Weight path / surgery checks (shared with set_order_path_mode,
-        # including aggregation + test=joint -> weight path off).
-        self._validate_order_path_mode(not aa.detach_order_mask, self.order_path_rule)
+        # Install the training-level flow (validated; the adaptive trainer
+        # installs the phase flow, resolved against gradient_flow_base).
+        self.set_gradient_flow(self.gradient_flow_base)
         # aggregate_minibatches: full-fold RFF-HSIC with a per-epoch hard
         # order / bandwidths and a minibatch surrogate gradient
         # (forecaster_utils.minibatch_aggregation, utils.hsic_rff).  Causal
@@ -5534,8 +5541,9 @@ class AttentionSelectorForecaster(pl.LightningModule):
                     'aggregate_minibatches requires order_loss.anticausal=false, '
                     'nd=hard, support=order, hsic_mode=biased, hsic_cross_fit=true '
                     'and hsic_bkd_exclude_dropped=false.')
-            # Surgery + aggregation: pairwise only (EpochHSICAggregator.step_paths);
-            # joint needs a detached mask (checked in _validate_order_path_mode).
+            # Path combination + aggregation: pairwise only
+            # (EpochHSICAggregator.step_paths); the joint test needs the weight
+            # path cut (checked in set_gradient_flow).
             from causaliT.training.forecaster_utils.minibatch_aggregation import (
                 EpochHSICAggregator)
             self._hsic_agg = EpochHSICAggregator(
@@ -5575,13 +5583,13 @@ class AttentionSelectorForecaster(pl.LightningModule):
         else:
             target, r_c = causal
         oa = self.model.order_attention()
-        M = oa._last_M                      # causal relaxed order, same noise
+        # Causal relaxed order of the step, already cut per
+        # gradient_flow ``order_loss.weight`` by the order block.
+        M = oa._last_M
         hard_nd = cfg.nd == "hard"
         if hard_nd:
             # Hard order of this step forward, relaxed order backward (ST).
             M = oa._last_M_hard.to(M) + M - M.detach()
-        if cfg.detach_order_mask:
-            M = M.detach()
         # nd=hard: ND(i) = every earlier node; G_S must not censor the tests.
         pi = torch.ones_like(oa._last_pi) if hard_nd else oa._last_pi.detach()
         if self._hsic_bw_frozen_sigmas is not None:
@@ -6451,31 +6459,33 @@ class AttentionSelectorForecaster(pl.LightningModule):
                 if hasattr(mod, "set_edge_offset"):
                     mod.set_edge_offset(float(saved.get("value", 0.0)))
 
+    def fixed_param_ids(self) -> set:
+        """ids of the parameters of ``training.gradient_flow.fixed``."""
+        cfg = getattr(self, "gradient_flow", None)
+        if cfg is None or not cfg.fixed:
+            return set()
+        ids = set()
+        for group in cfg.fixed:
+            for _, p in gflow.group_params(
+                    self.model, group, getattr(self, "_structural_params", ()),
+                    getattr(self, "_reconstruction_params", ())):
+                ids.add(id(p))
+        return ids
+
+    def apply_fixed(self) -> None:
+        """``requires_grad_(False)`` on every fixed parameter (idempotent)."""
+        ids = self.fixed_param_ids()
+        for p in self.parameters():
+            if id(p) in ids:
+                p.requires_grad_(False)
+
     def on_fit_start(self):
         """
-        Phase-level parameter freezing.
-
-        Called by Lightning at the start of each ``trainer.fit()`` call.
-        Freezes structural or reconstruction parameters when the corresponding
-        flag is set in ``config['training']``.
-
-        Only active when ``use_gradient_routing=True`` (param groups exist).
-        When gradient routing is off there are no parameter groups to freeze,
-        so both flags are expected to stay ``False`` and the loss weights do
-        the gating instead.
-
-        ``requires_grad`` is **not** persisted in checkpoints, so each new
-        stage's warm-started model starts fully unfrozen and this hook re-
-        applies the correct constraint.
+        Re-assert ``training.gradient_flow.fixed`` at each ``trainer.fit()``
+        (``requires_grad`` is not persisted in checkpoints).  The adaptive
+        trainer applies the per-phase trainability on top.
         """
-        if self.freeze_structural_params and self.use_gradient_routing:
-            for p in self._structural_params:
-                p.requires_grad_(False)
-            print("  [phase] Structural parameters frozen (requires_grad=False).")
-        if self.freeze_reconstruction_params and self.use_gradient_routing:
-            for p in self._reconstruction_params:
-                p.requires_grad_(False)
-            print("  [phase] Reconstruction parameters frozen (requires_grad=False).")
+        self.apply_fixed()
 
         # Rebuild the interference block mapping so it reflects the current
         # requires_grad state for this stage.

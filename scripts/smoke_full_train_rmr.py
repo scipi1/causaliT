@@ -1,7 +1,7 @@
 """Bounded smoke fit for the FULL_TRAIN *_rmr arms (row_max_rest variants).
 
 Runs 2 structure epochs on a 256-sample subset for each arm:
-  - full_train_v1_rmr            (row_max_rest, detach_order_mask=true)
+  - full_train_v1_rmr            (row_max_rest, weight path detached)
   - full_train_v2_surgery_rmr    (row_max_rest + order path surgery)
   - full_train_v1_rmr_agg        (row_max_rest + aggregate_minibatches)
 """

@@ -151,8 +151,6 @@ def _make_forecaster_config(free_query_embedding: bool = True) -> dict:
             "hsic_kernel_source": "rbf",
             "use_oracle_attention": False,
             "use_hard_masks": False,
-            "freeze_structural_params": False,
-            "freeze_reconstruction_params": False,
         },
     }
 

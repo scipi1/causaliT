@@ -9,8 +9,14 @@ anti_adjacency_terms: causal
 anti_adjacency_mode: causal_only
 anti_adjacency_support: order
 anti_adjacency_nd: hard
-detach_order_mask: true
+gradient_flow:
+  detach:
+    order_scores: [order_loss.weight, exclusion]
+    struct_gate: [exclusion]
 ```
+
+(The order test mask is detached through `gradient_flow`; see
+`GRADIENT_FLOW.md`.)
 
 The default, `pair_mean`, preserves the existing objective. Both ordinary
 minibatch evaluation and epoch-level RFF aggregation support the new mode.

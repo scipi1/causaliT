@@ -5,6 +5,8 @@ from copy import deepcopy
 
 import torch
 
+from causaliT.training.core.gradient_flow import read_mask
+
 
 class StructuralDynamics:
     """O(D) running moments; optional lag history costs O(D * max(lags)).
@@ -74,6 +76,11 @@ class StructuralDynamics:
             s["var"] = (1 - weight) * (s["var"] + weight * delta.square())
             if s["n"] >= self.warmup:
                 snr = s["mean"].abs() / (s["var"].clamp_min(0).sqrt() + self.eps)
+                # Only the entries the model reads (the gated G_S logits use
+                # the strict upper triangle): the never-read entries have an
+                # identically zero gradient and would pin the median at 0.
+                mask = read_mask(name, p)
+                snr = snr[mask] if mask is not None else snr.flatten()
                 snrs.append(snr.flatten())
                 metrics[f"{name}/grad_snr_median"] = snr.median()
                 metrics[f"{name}/grad_snr_std"] = snr.std(unbiased=False)

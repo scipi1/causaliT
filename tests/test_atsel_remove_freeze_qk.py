@@ -16,10 +16,11 @@ directly:
   embedding.  Implemented as an ``nn.Identity`` in place of the ``nn.Linear``,
   which requires ``d_model == d_qk * n_heads`` so the pass-through has the right
   shape.
-* ``freeze_query_projection`` / ``freeze_key_projection`` — keep ``W_q`` / ``W_K``
-  but ``requires_grad_(False)`` at construction.  Because ``classify_parameters``
-  skips ``requires_grad=False`` tensors, the freeze survives adaptive
-  phase-switches (the ``PhaseController`` only re-enables params it classified).
+* ``training.gradient_flow.fixed: [query_projection | key_projection]`` — keep
+  ``W_q`` / ``W_K`` but make them non-trainable (applied by the forecaster;
+  tested in ``test_gradient_flow.py``).  Here: the group resolves to exactly
+  the projection parameters, and a non-trainable ``W_q`` gets no gradient and
+  is skipped by ``classify_parameters``.
 
 These tests verify construction, dimension validation, forward/backward
 behaviour, and the gradient-routing consequences of each lever.
@@ -36,6 +37,7 @@ project_root = Path(__file__).parent.parent
 sys.path.insert(0, str(project_root))
 
 from causaliT.core.architectures.attention_selector import AttentionSelectorLayer
+from causaliT.training.core import gradient_flow as gflow
 from causaliT.training.core.gradient_routing import classify_parameters
 
 
@@ -90,11 +92,10 @@ def _make_model(
     free_query_embedding: bool = True,
     remove_query_projection: bool = False,
     remove_key_projection: bool = False,
-    freeze_query_projection: bool = False,
-    freeze_key_projection: bool = False,
+    fixed=(),
     d_qk: int = D_QK,
 ) -> AttentionSelectorLayer:
-    return AttentionSelectorLayer(
+    model = AttentionSelectorLayer(
         model="test_model",
         ds_embed_S=_svfa_embed_cfg(VOCAB_S),
         ds_embed_X=_svfa_embed_cfg(VOCAB_X),
@@ -124,9 +125,12 @@ def _make_model(
         shared_query=shared_query,
         remove_query_projection=remove_query_projection,
         remove_key_projection=remove_key_projection,
-        freeze_query_projection=freeze_query_projection,
-        freeze_key_projection=freeze_key_projection,
     )
+    # gradient_flow.fixed, as the forecaster applies it.
+    for group in fixed:
+        for _, p in gflow.group_params(model, group):
+            p.requires_grad_(False)
+    return model
 
 
 def _make_inputs():
@@ -212,13 +216,13 @@ class TestDimensionValidation:
 
 class TestFreezing:
     def test_freeze_query_projection_requires_grad_false(self):
-        m = _make_model(freeze_query_projection=True)
+        m = _make_model(fixed=["query_projection"])
         assert isinstance(m.attention.query_projection, nn.Linear)  # still a W_q
         for p in m.attention.query_projection.parameters():
             assert p.requires_grad is False
 
     def test_freeze_key_projection_requires_grad_false(self):
-        m = _make_model(freeze_key_projection=True)
+        m = _make_model(fixed=["key_projection"])
         for p in m.attention.key_projection.parameters():
             assert p.requires_grad is False
 
@@ -232,7 +236,7 @@ class TestFreezing:
         # W_q is NOT routed to the structural group.  This is exactly what makes
         # the freeze persist across adaptive phase switches (the PhaseController
         # only re-enables params it classified as structural).
-        m = _make_model(freeze_query_projection=True)
+        m = _make_model(fixed=["query_projection"])
         structural, _ = classify_parameters(m)
         struct_ids = {id(p) for p in structural}
         for p in m.attention.query_projection.parameters():
@@ -270,7 +274,7 @@ class TestForwardBackward:
         assert attn.shape == (BATCH, X_SEQ_LEN, S_SEQ_LEN + X_SEQ_LEN)
 
     def test_frozen_wq_receives_no_gradient(self):
-        model = _make_model(freeze_query_projection=True)
+        model = _make_model(fixed=["query_projection"])
         model.train()
         source, x_actual, x_blanked = _make_inputs()
         pred_x, _, _ = model.forward_with_actual(source, x_blanked, x_actual)

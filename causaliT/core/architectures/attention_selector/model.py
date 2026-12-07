@@ -578,13 +578,10 @@ class AttentionSelectorLayer(nn.Module):
         # projection couples every query and aligns them to the keys, numbing the
         # per-node query embeddings (see the SELF_ATTENTION spurious-S3->X4
         # investigation).  ``remove_*`` requires d_qk == d_model so the raw
-        # embedding width matches the score width.  ``freeze_*`` merely sets
-        # requires_grad=False (the freeze persists across adaptive phase switches
-        # because the gradient router keeps only requires_grad=True params).
+        # embedding width matches the score width.  To keep a projection but
+        # make it non-trainable use training.gradient_flow.fixed.
         remove_query_projection: bool = True,
         remove_key_projection: bool = True,
-        freeze_query_projection: bool = False,
-        freeze_key_projection: bool = False,
 
         # CommutatorSelfAttention direction-gate parametrisation (only used when
 
@@ -684,7 +681,6 @@ class AttentionSelectorLayer(nn.Module):
         order_sinkhorn_iters: int = 20,
         order_r_init: str = "flat",
         order_existence_threshold: float = 0.5,
-        order_detach_exclusion: bool = True,
         order_exclusion_tnorm: str = "min",
         # Selector options; injected by the forecaster from
         # adaptive_training.{recon,structure}.{gate_opt,combine}.
@@ -717,7 +713,6 @@ class AttentionSelectorLayer(nn.Module):
             order_sinkhorn_iters=order_sinkhorn_iters,
             order_r_init=order_r_init,
             order_existence_threshold=order_existence_threshold,
-            order_detach_exclusion=order_detach_exclusion,
             order_exclusion_tnorm=order_exclusion_tnorm,
             recon_gate_opt=recon_gate_opt,
             struct_gate_opt=struct_gate_opt,
@@ -1387,14 +1382,11 @@ class AttentionSelectorLayer(nn.Module):
             query_norm_learnable=query_norm_learnable,
             query_norm_init_scale=query_norm_init_scale,
             query_norm_target=query_norm_target,
-            # Remove / freeze the structural query & key projections (W_q / W_K).
-
+            # Remove the structural query & key projections (W_q / W_K).
             # On the cross block these own the (optionally shared) projections,
-            # so this is where the removal / freeze actually takes effect.
+            # so this is where the removal actually takes effect.
             remove_query_projection=remove_query_projection,
             remove_key_projection=remove_key_projection,
-            freeze_query_projection=freeze_query_projection,
-            freeze_key_projection=freeze_key_projection,
             # Value-structure injection: combine the source identity code with
             # the value stream ("concat" widens W_V; "sum" keeps its width).
             value_structure_dim=vsi_dim,
@@ -1479,14 +1471,11 @@ class AttentionSelectorLayer(nn.Module):
                 query_norm_learnable=query_norm_learnable,
                 query_norm_init_scale=query_norm_init_scale,
                 query_norm_target=query_norm_target,
-                # Remove / freeze the self block's OWN W_q / W_K.  No-op when it
-
+                # Remove the self block's OWN W_q / W_K.  No-op when it
                 # borrows the cross projection (query_external / key_external),
                 # since an external projection takes priority in AttentionLayer.
                 remove_query_projection=remove_query_projection,
                 remove_key_projection=remove_key_projection,
-                freeze_query_projection=freeze_query_projection,
-                freeze_key_projection=freeze_key_projection,
                 # Value-structure injection: combine the source identity code
                 # with the value stream ("concat" widens W_V; "sum" keeps it).
                 value_structure_dim=vsi_dim,

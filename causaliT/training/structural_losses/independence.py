@@ -81,8 +81,8 @@ _REMOVED_ORDER_LOSS_KEYS = {
     "anti_adjacency_terms": "order_loss.anticausal",
     "anti_adjacency_mode": "order_loss.anticausal (legacy anti-causal regressors)",
     "anti_adjacency_transform": "order_loss.transform (log | linear)",
-    "anticausal_selector_grad": "nothing (removed)",
-    "anti_adjacency_detach_a_residuals": "nothing (removed)",
+    "anticausal_selector_grad": "training.gradient_flow.detach",
+    "anti_adjacency_detach_a_residuals": "training.gradient_flow.detach",
     "order_anticausal_surgery": "order_loss.anticausal (automatic)",
 }
 
@@ -132,11 +132,12 @@ class AntiAdjacencyConfig:
     test           pairwise | joint (RESIT: one test per node)
     null           global (scalar nu) | per_pair (closed-form null per pair)
     ratio_floor    clamp C/nu >= 1;  ratio_cap: clamp A/nu <= cap
-    detach_a/_c    drop the residual path of A / C
-    selector_grad  raw | none (G_S detached in the anti-causal forward)
-    detach_order_mask  ablation: M carries no gradient
     transform      log_ratio (log(eps + ratio)) | linear (ratio = HSIC / nu,
                    no log; eps unused)
+
+    Gradient-flow cuts are NOT settings of the loss: the model hands it an
+    order mask / residuals that are already cut per
+    ``training.gradient_flow`` (``causaliT.training.core.gradient_flow``).
     """
 
     lam: float = 0.0
@@ -149,10 +150,6 @@ class AntiAdjacencyConfig:
     null: str = "global"
     ratio_floor: bool = False
     ratio_cap: Optional[float] = None
-    detach_a: bool = False
-    detach_c: bool = False
-    selector_grad: str = "raw"
-    detach_order_mask: bool = False
     transform: str = "log_ratio"
     aggregation: str = "pair_mean"
 
@@ -180,10 +177,11 @@ class AntiAdjacencyConfig:
 
         ``anticausal: true`` uses the legacy anti-causal regressors with the
         log combination ``log C - a log A`` and, in the forecaster, enables
-        dual regressors, anti-causal surgery and order path surgery.  The
+        dual regressors and anti-causal surgery (it requires
+        ``training.gradient_flow.path_combine: protect_weight``).  The
         overall weight stays ``training.lambda_hsic``.  The remaining
         ``anti_adjacency_*`` keys (eps, support, nd, test, null, ratio
-        floor / cap, detach_c_residuals, aggregation) are unchanged.
+        floor / cap, aggregation) are unchanged.
         """
         ol = resolve_order_loss(tr)
         cap = tr.get("anti_adjacency_ratio_cap", None)
@@ -201,8 +199,6 @@ class AntiAdjacencyConfig:
             null=str(tr.get("anti_adjacency_null", "global")),
             ratio_floor=bool(tr.get("anti_adjacency_ratio_floor", False)),
             ratio_cap=None if cap is None else float(cap),
-            detach_c=bool(tr.get("anti_adjacency_detach_c_residuals", False)),
-            detach_order_mask=bool(tr.get("detach_order_mask", False)),
             transform="log_ratio" if (anticausal or ol["transform"] == "log") else "linear",
             aggregation=str(tr.get("anti_adjacency_aggregation", "pair_mean")),
         )
@@ -221,7 +217,6 @@ class AntiAdjacencyConfig:
             "anti_adjacency_nd": (self.nd, ("soft", "hard")),
             "anti_adjacency_test": (self.test, ("pairwise", "joint")),
             "anti_adjacency_null": (self.null, ("global", "per_pair")),
-            "anticausal_selector_grad": (self.selector_grad, ("raw", "none")),
             "anti_adjacency_transform": (self.transform, ("log_ratio", "linear")),
         }
         for key, (value, allowed) in choices.items():
@@ -234,10 +229,9 @@ class AntiAdjacencyConfig:
                 self.terms != "causal" or self.mode != "causal_only" or
                 self.support != "order"):
             raise ValueError("row_max_rest requires pairwise, nd=hard, terms=causal, "
-                             "mode=causal_only and support=order. "
-                             "detach_order_mask is free: with it false the support is "
-                             "still detached (row_max_rest_mean) and only the loss "
-                             "values carry the order-mask gradient (weight path).")
+                             "mode=causal_only and support=order (its support is "
+                             "always detached; only the loss values carry the "
+                             "order-mask gradient of the weight path).")
         if self.test == "joint" and (self.nd != "hard" or self.terms != "causal"
                                      or self.mode != "causal_only" or hsic_mode != "biased"):
             raise ValueError("anti_adjacency_test=joint requires anti_adjacency_nd=hard, "
@@ -370,13 +364,9 @@ def anti_adjacency_loss(
     a, eps = cfg.lam, cfg.eps
     kw = kernel.pair_kwargs()
     H_c = torch.nan_to_num(hsic_cross_per_pair(target, r_c, **kw)[1])
-    H_c_C = H_c.detach() if cfg.detach_c else H_c
     if r_a is None:
-        r_a = r_c
-        H_a = H_c.detach() if cfg.detach_a else H_c
+        r_a, H_a = r_c, H_c
     else:
-        if cfg.detach_a:
-            r_a = r_a.detach()
         H_a = torch.nan_to_num(hsic_cross_per_pair(target, r_a, **kw)[1])
 
     if cfg.null == "per_pair" and kernel.mode != "biased":
@@ -410,7 +400,7 @@ def anti_adjacency_loss(
             A_ = A_.clamp_max(cap)
         return C_, A_
 
-    C, A = pair_ratios(M, H_c_C, H_a)
+    C, A = pair_ratios(M, H_c, H_a)
     tf = cfg.transform
     c_term = _transform(C, eps, tf)
     a_term = (torch.zeros_like(c_term) if cfg.terms == "causal"

@@ -767,8 +767,6 @@ def _make_forecaster_config(homogeneous_nodes: bool = True, **training) -> dict:
             "hsic_kernel_source": "rbf",
             "use_oracle_attention": False,
             "use_hard_masks": False,
-            "freeze_structural_params": False,
-            "freeze_reconstruction_params": False,
         },
     }
     cfg = deepcopy(cfg)

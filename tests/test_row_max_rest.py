@@ -15,7 +15,7 @@ from causaliT.training.forecaster_utils.minibatch_aggregation import pairwise_ob
 def config():
     return AntiAdjacencyConfig.from_config({
         "order_loss": {"enabled": True, "transform": "linear"},
-        "anti_adjacency_nd": "hard", "detach_order_mask": True,
+        "anti_adjacency_nd": "hard",
         "anti_adjacency_aggregation": "row_max_rest",
     })
 
@@ -46,10 +46,14 @@ def test_reject_incompatible(field, value):
         replace(config(), **{field: value}).validate()
 
 
-def test_detach_order_mask_false_allowed():
-    # Weight path (v2_surgery): the support is detached inside row_max_rest_mean,
-    # so detach_order_mask=false only adds the order-mask gradient on the values.
-    replace(config(), detach_order_mask=False).validate()
+def test_weight_path_reaches_values_not_support():
+    # The support is detached inside row_max_rest_mean: a live order mask
+    # only adds the gradient on the values (weight path).
+    M = torch.triu(torch.ones(3, 3), diagonal=1).requires_grad_(True)
+    values = torch.tensor([[0., 1., 2.], [0., 0., 3.], [0., 0., 0.]]).T
+    loss = row_max_rest_mean(values * M.T, M.detach().T > 0.5)
+    loss.backward()
+    assert M.grad.abs().sum() > 0
 
 
 def test_exact_and_aggregated_paths_match():

@@ -109,19 +109,22 @@ second order), overriding ``training.structural_grad``.  ``joint`` must stay
     joint:      {structural_grad: hsic}
     structure:  {structural_grad: hsic_unrolled}   # alternate stage
 
-Order weight path per phase: the ``joint`` and ``structure`` blocks accept
-``weight_path`` (bool: the order loss also differentiates through the order
-mask M, i.e. the test set) and ``path_surgery`` (off | protect_weight | and:
-how the weight- and residual-path gradients of the order scores combine;
-``and`` moves a score entry only where both paths agree in sign).  Missing
-keys fall back to ``training.detach_order_mask`` / ``order_path_surgery``.
-Typical use: turn the weight path on when G_S starts training::
+Gradient flow per phase (``causaliT.training.core.gradient_flow``): the
+``joint`` and ``structure`` blocks accept a ``gradient_flow`` block whose
+``detach`` map / ``path_combine`` REPLACE the training-level ones (no merge;
+``fixed`` is global).  Typical use: weight path off and G_S out in joint,
+both paths with the AND combination when G_S starts training::
 
-    training:   {detach_order_mask: true}
-    joint:      {train_struct_gate: false}
-    structure:  {train_struct_gate: true, weight_path: true, path_surgery: and}
+    training:
+      gradient_flow: {detach: {order_scores: [order_loss.weight, exclusion]}}
+    joint:
+      gradient_flow: {detach: {order_scores: [order_loss.weight, exclusion],
+                               struct_gate: all}}
+    structure:
+      gradient_flow: {detach: {order_scores: [exclusion]}, path_combine: and}
 
-Not supported with ``training.order_loss.anticausal``.
+Every configured phase is validated at startup (hard error when a trainable
+group receives no gradient).
 
 
 Requirements
@@ -246,6 +249,7 @@ from torch.utils.data import DataLoader
 
 from causaliT.training.callbacks import KFoldResultsTracker
 from causaliT.training.adaptive_utils.stage_policy import parse_stage_policy
+from causaliT.training.core import gradient_flow as gflow
 
 # Plain-container coercion, score-margin helper, cross-fit partitioner and JSON
 # serializer shared with the rest of the staged-training utilities.
@@ -412,6 +416,13 @@ class PhaseController(Callback):
         self.test_idx = test_idx
         self.cross_fitting: bool = dm is not None and bool(stage_splits)
 
+        # Gradient flow: removed keys raise; every phase block parses.
+        gflow.reject_legacy_keys(config)
+        _gf_base = gflow.resolve_training(config.get("training"))
+        _ad = _to_plain_container(config.get("adaptive_training", {})) or {}
+        for _ph, _blk in _ad.items():
+            if isinstance(_blk, dict) and "gradient_flow" in _blk:
+                gflow.resolve_phase(_gf_base, _ph, _blk)
 
         ad = _to_plain_container(config.get("adaptive_training", {})) or {}
         self.adaptive_cfg: Dict[str, Any] = ad
@@ -1905,30 +1916,14 @@ class PhaseController(Callback):
         if phase not in _PHASE_CODE:
             raise ValueError(f"Unknown phase {phase!r}")
 
-        # Trainability: structure params train in structure / joint, recon
-        # params in every reconstruction phase and in joint.  The G_S logits
-        # follow the phase's ``train_struct_gate`` (default true), so G_S can
-        # stay frozen at its init in joint and start training later.
-        train_struct = phase in ("structure", "joint")
-        train_recon = phase in ("warmup", "reconstruct", "final_reconstruct", "joint")
-        gate_ids = self._struct_gate_ids(pl_module)
-        train_gate = train_struct and self._train_struct_gate(phase)
-        for p in struct_params:
-            p.requires_grad_(train_gate if id(p) in gate_ids else train_struct)
-        for p in recon_params:
-            p.requires_grad_(train_recon)
-        if gate_ids and train_struct:
-            pl_module.log("struct_gate_trainable", float(train_gate),
-                          on_step=False, on_epoch=True)
-
         # Structural gradient order (first order 'hsic' / DARTS
         # 'hsic_unrolled'): set BEFORE the joint loader so its guard sees the
         # effective mode of this phase.
         self._apply_structural_grad_cfg(pl_module, phase)
 
-        # Order weight path + its surgery (per-phase weight_path /
-        # path_surgery of the joint / structure blocks).
-        self._apply_order_path_cfg(pl_module, phase)
+        # Gradient flow of the phase: trainability (phase type, fixed groups,
+        # 'all' detaches), the per-computation cuts and the path combination.
+        self._apply_gradient_flow(pl_module, phase, struct_params, recon_params)
 
         # Joint side loader (structure split for the HSIC residual); cleared
         # in every other phase so fold B / the in-batch residual is used.
@@ -1942,6 +1937,7 @@ class PhaseController(Callback):
         # Descendant-HSIC / bandwidth overrides (honoured in every
         # phase; warmup and final inherit the reconstruct block).
         phase_cfg = self._phase_cfg(phase)
+        train_struct = phase in self._STRUCT_TRAIN_PHASES
         if train_struct and not resume:
             self._latch_order_tau_start(trainer.current_epoch)
             self._struct_entry_count += 1
@@ -2089,13 +2085,6 @@ class PhaseController(Callback):
         p = getattr(oa, "struct_gate_logits", None) if oa is not None else None
         return {id(p)} if isinstance(p, torch.nn.Parameter) else set()
 
-    def _train_struct_gate(self, phase: str) -> bool:
-        """Per-phase ``train_struct_gate`` of the joint / structure block
-        (default true): False keeps G_S frozen at its current value."""
-        if phase not in ("joint", "structure"):
-            return False
-        return bool(self._phase_cfg(phase).get("train_struct_gate", True))
-
     # Phases whose block may carry ``structural_grad`` (the only phases that
     # train the structure; ``alternate`` uses the ``structure`` block).
     _STRUCT_GRAD_PHASES = ("joint", "structure")
@@ -2137,59 +2126,94 @@ class PhaseController(Callback):
                       float(mode == "hsic_unrolled"),
                       on_step=False, on_epoch=True)
 
-    # Per-phase order-path keys of the joint / structure blocks.
-    _ORDER_PATH_KEYS = ("weight_path", "path_surgery")
+    # Phases whose parameter groups train (by phase type).
+    _STRUCT_TRAIN_PHASES = ("structure", "joint")
+    _RECON_TRAIN_PHASES = ("warmup", "reconstruct", "final_reconstruct", "joint")
 
-    def _apply_order_path_cfg(self, pl_module: pl.LightningModule,
-                              phase: str) -> None:
-        """Apply the per-phase order weight path and its surgery.
+    def _phase_flow(self, pl_module: pl.LightningModule, phase: str):
+        """Resolved gradient flow of ``phase`` (training level + phase block)."""
+        base = getattr(pl_module, "gradient_flow_base", None)
+        if base is None:
+            base = gflow.resolve_training(self.config.get("training"))
+        block = self._phase_cfg(phase) if phase in gflow.STRUCT_PHASES else None
+        return gflow.resolve_phase(base, phase, block)
 
-        ``weight_path`` (bool): the order loss differentiates through the
-        order mask M (the test set); ``path_surgery`` (off | protect_weight |
-        and): how the weight- and residual-path gradients of the order scores
-        are combined.  Missing keys fall back to the training-level values
-        (``detach_order_mask`` / ``order_path_surgery``, snapshotted on the
-        first call), so legacy configs are unchanged.  Pure reconstruction
-        phases leave the mode untouched (the order scores are frozen).  On
-        the first call every configured block is validated, so an invalid
-        combination fails at startup instead of at the phase switch.
-        """
-        setter = getattr(pl_module, "set_order_path_mode", None)
-        if not callable(setter):
-            return
-        if getattr(self, "_order_path_default", None) is None:
-            aa = getattr(pl_module, "anti_adjacency", None)
-            self._order_path_default = (
-                not bool(getattr(aa, "detach_order_mask", False)),
-                str(getattr(pl_module, "order_path_rule", "off")))
-            configured = [ph for ph in self._STRUCT_GRAD_PHASES
-                          if any(k in self._phase_cfg(ph) for k in self._ORDER_PATH_KEYS)]
-            # Validation only: each configured mode goes through the setter
-            # (same checks as a real switch), then the training-level mode is
-            # restored.  A failure raises before any training step.
-            for ph in configured:
-                setter(*self._order_path_mode(ph))
-            if configured:
-                setter(*self._order_path_default)
-        if phase not in self._STRUCT_GRAD_PHASES:
-            return
-        if not any(k in self._phase_cfg(ph) for ph in self._STRUCT_GRAD_PHASES
-                   for k in self._ORDER_PATH_KEYS):
-            return      # no per-phase keys: keep the training-level mode
-        weight_path, surgery = self._order_path_mode(phase)
-        setter(weight_path, surgery)
-        pl_module.log("order_weight_path", float(weight_path),
-                      on_step=False, on_epoch=True)
-        pl_module.log("order_path_surgery_and",
-                      float(getattr(pl_module, "order_path_rule", "off") == "and"),
-                      on_step=False, on_epoch=True)
+    def _phase_trainable(self, pl_module, phase, cfg, struct_params, recon_params):
+        """ids of the parameters trainable in ``phase``: phase type (structure
+        params in structure / joint, recon params in reconstruction phases and
+        joint), minus the fixed groups and the groups detached from ``all``."""
+        ids = set()
+        if phase in self._STRUCT_TRAIN_PHASES:
+            ids |= {id(p) for p in struct_params}
+        if phase in self._RECON_TRAIN_PHASES:
+            ids |= {id(p) for p in recon_params}
+        model = getattr(pl_module, "model", pl_module)
+        for group in gflow.GROUPS:
+            if group in cfg.fixed or cfg.excluded_from_phase(group):
+                ids -= {id(p) for _, p in gflow.group_params(
+                    model, group, struct_params, recon_params)}
+        return ids
 
-    def _order_path_mode(self, phase: str) -> tuple:
-        """(weight_path, path_surgery) of ``phase`` with training defaults."""
-        cfg = self._phase_cfg(phase)
-        weight_path, surgery = self._order_path_default
-        return (bool(cfg.get("weight_path", weight_path)),
-                cfg.get("path_surgery", surgery))
+    def _loss_context(self, pl_module, phase) -> "gflow.LossContext":
+        """What the losses of ``phase`` can deliver (reachability check)."""
+        aa = getattr(pl_module, "anti_adjacency", None)
+        oa_get = getattr(getattr(pl_module, "model", None), "order_attention", None)
+        oa = oa_get() if callable(oa_get) else None
+        block = self._phase_cfg(phase)
+        l0 = float(block.get("lambda_l0", 0.0 if phase == "joint"
+                             else getattr(pl_module, "lambda_l0", 0.0)) or 0.0)
+        return gflow.LossContext(
+            order_loss_on=bool(getattr(aa, "on", False)),
+            l0_active=l0 > 0.0,
+            gate_on=getattr(oa, "struct_gate_logits", None) is not None,
+            exclusion_consumed=bool(getattr(pl_module, "hsic_exclude_descendants", False)))
+
+    def _validate_gradient_flow(self, pl_module, struct_params, recon_params) -> None:
+        """Startup validation of every structure-training phase of the
+        schedule: the phase block parses, the module accepts the flow and
+        every trainable cuttable group has a live gradient source."""
+        setter = getattr(pl_module, "set_gradient_flow", None)
+        current = getattr(pl_module, "gradient_flow", None)
+        phases = [ph for ph in gflow.STRUCT_PHASES
+                  if ph == "joint" and "joint" in self.schedule
+                  or ph == "structure" and "alternate" in self.schedule]
+        for ph in phases:
+            cfg = self._phase_flow(pl_module, ph)
+            if callable(setter):
+                setter(cfg)
+            trainable = self._phase_trainable(pl_module, ph, cfg, struct_params, recon_params)
+            model = getattr(pl_module, "model", pl_module)
+            groups = [g for g in gflow.CUTTABLE
+                      if any(id(p) in trainable for _, p in gflow.group_params(model, g))]
+            gflow.check_reachability(cfg, self._loss_context(pl_module, ph), ph, groups)
+        if callable(setter) and current is not None:
+            setter(current)
+
+    def _apply_gradient_flow(self, pl_module: pl.LightningModule, phase: str,
+                             struct_params, recon_params) -> None:
+        """Apply the gradient flow of ``phase``: install the cuts / path
+        combination on the module and set ``requires_grad`` per the phase
+        type, ``fixed`` and the ``all`` detaches.  Every configured phase is
+        validated on the first call, so an invalid flow fails at startup."""
+        if not getattr(self, "_gradient_flow_validated", False):
+            self._validate_gradient_flow(pl_module, struct_params, recon_params)
+            self._gradient_flow_validated = True
+        cfg = self._phase_flow(pl_module, phase)
+        setter = getattr(pl_module, "set_gradient_flow", None)
+        if callable(setter) and phase in gflow.STRUCT_PHASES:
+            setter(cfg)
+        trainable = self._phase_trainable(pl_module, phase, cfg, struct_params, recon_params)
+        for p in list(struct_params) + list(recon_params):
+            p.requires_grad_(id(p) in trainable)
+        self._phase_trainable_ids = trainable
+        if phase in gflow.STRUCT_PHASES:
+            logger.info("[adaptive] gradient flow '%s': %s", phase, cfg.describe())
+            gate_ids = self._struct_gate_ids(pl_module)
+            if gate_ids:
+                pl_module.log("struct_gate_trainable", float(bool(gate_ids & trainable)),
+                              on_step=False, on_epoch=True)
+            pl_module.log("order_path_combine_and", float(cfg.path_combine == "and"),
+                          on_step=False, on_epoch=True)
 
     def _apply_joint_loader(self, pl_module: pl.LightningModule, phase: str) -> None:
         """Install the structure-split side loader in ``joint``; clear it otherwise.
@@ -2433,25 +2457,15 @@ class PhaseController(Callback):
                     "recompute them on split changes."
                 )
 
-        # 2. Parameter-group trainability matches the phase (G_S logits per
-        # ``train_struct_gate``).
-        gate_ids = self._struct_gate_ids(pl_module)
-        want_struct = phase in ("structure", "joint")
-        want_gate = want_struct and self._train_struct_gate(phase)
-        struct_check = [p for p in struct_params if id(p) not in gate_ids]
-        recon_check = recon_params
-        if any(p.requires_grad != want_gate for p in struct_params if id(p) in gate_ids):
-            raise RuntimeError(
-                f"[adaptive] G_S trainability mismatch at '{phase}' entry.")
-        want_recon = phase in ("warmup", "reconstruct", "final_reconstruct", "joint")
-        if any(p.requires_grad != want_struct for p in struct_check):
-            raise RuntimeError(
-                f"[adaptive] structural params trainability mismatch at '{phase}' entry."
-            )
-        if any(p.requires_grad != want_recon for p in recon_check):
-            raise RuntimeError(
-                f"[adaptive] reconstruction params trainability mismatch at '{phase}' entry."
-            )
+        # 2. Parameter-group trainability matches the phase's gradient flow
+        # (phase type, fixed groups, 'all' detaches).
+        want = self._phase_trainable(pl_module, phase, self._phase_flow(pl_module, phase),
+                                     struct_params, recon_params)
+        for group, params in (("structural", struct_params),
+                              ("reconstruction", recon_params)):
+            if any(p.requires_grad != (id(p) in want) for p in params):
+                raise RuntimeError(
+                    f"[adaptive] {group} params trainability mismatch at '{phase}' entry.")
 
         # 3. Gate mode matches the phase spec on every gated module.
         want_dense, want_eval = self._dense_gate_expected(phase)

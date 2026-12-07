@@ -41,6 +41,7 @@ class CheckGuidedAlternation(pl.Callback):
         self.phase = None
         self.before = None
         self.hook = None
+        self.flow = None
 
     def on_train_start(self, trainer, model):
         order_attention = model.model.order_attention()
@@ -62,6 +63,17 @@ class CheckGuidedAlternation(pl.Callback):
         controller = next(c for c in trainer.callbacks if hasattr(c, "current_phase"))
         self.phase = controller.current_phase
         self.before = model.model.order_attention().order_scores.detach().clone()
+        if self.phase == "structure":
+            # This arm: residual path only for order_scores and G_S, no surgery.
+            flow = model.gradient_flow
+            ok = (flow.cut("order_scores", "order_loss.weight")
+                  and not flow.cut("order_scores", "structural_forward")
+                  and not flow.cut("struct_gate", "structural_forward")
+                  and not flow.excluded_from_phase("struct_gate")
+                  and flow.path_combine == "off")
+            if not ok:
+                raise AssertionError(f"Unexpected structure gradient flow: {flow.describe()}")
+            self.flow = flow.describe()
 
     def on_train_epoch_end(self, trainer, model):
         scores = model.model.order_attention().order_scores.detach()
@@ -128,6 +140,7 @@ def validate_output(out, check, device, elapsed):
         device=device,
         elapsed_seconds=round(elapsed, 2),
         guided_reconstruction_seen=check.guided_seen,
+        structure_gradient_flow=check.flow,
         epochs=check.rows,
         artifacts=sorted(p.name for p in out.rglob("*") if p.is_file()),
     )

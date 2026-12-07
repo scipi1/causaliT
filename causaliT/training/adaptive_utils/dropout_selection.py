@@ -101,9 +101,10 @@ def _recon_warmup(model, dm, warmup_epochs: int, cluster: bool,
                   metrics_logger=None) -> None:
     """Reconstruction-only warmup: train with the structure frozen.
 
-    Uses the forecaster's ``training.freeze_structural_params`` flag (applied
-    in ``on_fit_start``): with gradient routing the structural optimizer step
-    is then a no-op, so this is exactly the reconstruct phase.
+    The caller makes the structural group non-trainable (gradient_flow
+    ``fixed: [structural]``, applied in ``on_fit_start``): with gradient
+    routing the structural optimizer step is then a no-op, so this is
+    exactly the reconstruct phase.
     """
     if hasattr(dm, "set_active_phase"):
         dm.set_active_phase("reconstruct")
@@ -203,10 +204,18 @@ def run_dropout_selection(
     for p in candidates:
         cfg_p = copy.deepcopy(config)
         _set_regressor_dropout(cfg_p, p)
+        # Recon-only warmup: the structural group is fixed for this probe.
+        gf = cfg_p["training"].setdefault("gradient_flow", {}) or {}
+        cfg_p["training"]["gradient_flow"] = gf
+        gf["fixed"] = sorted(set(gf.get("fixed") or []) | {"structural"})
+        if "detach" in gf:
+            gf["detach"] = {g: c for g, c in gf["detach"].items()
+                            if g not in ("order_scores", "struct_gate")}
+        else:
+            gf["detach"] = {}
         # Identical init across candidates: same seed -> same weights.
         seed_everything(seed)
         model = create_model_instance(cfg_p, data_dir)
-        model.freeze_structural_params = True  # recon-only warmup
         metrics_logger = CSVLogger(
             save_dir=str(Path(save_dir) / "dropout_selection_logs"),
             name=f"dropout_{p:g}",

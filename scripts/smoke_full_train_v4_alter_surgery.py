@@ -34,9 +34,10 @@ class CheckPathMode(pl.Callback):
 
     def on_train_epoch_start(self, trainer, model):
         controller = next(c for c in trainer.callbacks if hasattr(c, "current_phase"))
+        flow = model.gradient_flow
         self.rows.append((controller.current_phase,
-                          not model.anti_adjacency.detach_order_mask,
-                          model.order_path_rule))
+                          not flow.cut("order_scores", "order_loss.weight"),
+                          flow.path_combine))
 
 
 def main():

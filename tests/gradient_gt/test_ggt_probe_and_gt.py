@@ -16,6 +16,24 @@ ROOT = Path(__file__).resolve().parents[2]
 RUN = ROOT / "experiments/6_INVESTIGATIONS/FULL_TRAIN/results/full_train_v1_20261130T160942_4e63fb30"
 CKPT = RUN / "k_0/checkpoints/epoch=339-train_loss=0.00.ckpt"
 
+
+def _ckpt_unusable() -> str:
+    """Skip reason: no checkpoint, or one saved before training.gradient_flow
+    (its config carries removed keys and cannot be loaded, by design)."""
+    if not CKPT.exists():
+        return "run checkpoint not available"
+    import torch
+    from causaliT.training.core.gradient_flow import reject_legacy_keys
+    hp = torch.load(CKPT, map_location="cpu", weights_only=False).get("hyper_parameters", {})
+    try:
+        reject_legacy_keys(hp.get("config", hp))
+    except ValueError:
+        return "checkpoint predates training.gradient_flow (legacy keys)"
+    return ""
+
+
+_SKIP = _ckpt_unusable()
+
 # Chain 0 -> 1 -> 2 plus 0 -> 2; node 3 isolated.
 A = np.zeros((4, 4), int)
 A[0, 1] = A[1, 2] = A[0, 2] = 1
@@ -95,7 +113,7 @@ def test_row_max_rest_penalises_one_bad_pair():
     assert d_pair > 0 and d_row / d_pair == pytest.approx(N / 4)
 
 
-@pytest.mark.skipif(not CKPT.exists(), reason="run checkpoint not available")
+@pytest.mark.skipif(bool(_SKIP), reason=_SKIP or "-")
 def test_pair_matrix_and_aggregation_override():
     probe = StructuralGradientProbe(CKPT, tau=4.0, device="cpu")
     aa = probe.model.anti_adjacency
@@ -114,13 +132,13 @@ def test_pair_matrix_and_aggregation_override():
     assert np.isfinite(res.grads["order_scores"]).all()
 
 
-@pytest.mark.skipif(not CKPT.exists(), reason="run checkpoint not available")
+@pytest.mark.skipif(bool(_SKIP), reason=_SKIP or "-")
 def test_path_gradient_on_checkpoint():
     probe = StructuralGradientProbe(CKPT, tau=4.0, device="cpu")
-    surgery, aa = probe.model.order_path_surgery, probe.model.anti_adjacency
+    flow = probe.model.gradient_flow
     res = probe.path_gradient(n_batches=2, batch_size=64)
     # probe settings restored
-    assert probe.model.order_path_surgery == surgery and probe.model.anti_adjacency is aa
+    assert probe.model.gradient_flow == flow
     assert set(res) == {"weight", "residual", "surgery_global", "surgery_node"}
     gw, gr = res["weight"].per_batch["order_scores"], res["residual"].per_batch["order_scores"]
     assert np.abs(gw).sum() > 0 and np.abs(gr).sum() > 0
@@ -133,7 +151,7 @@ def test_path_gradient_on_checkpoint():
         assert (gs[b] - gw[b]) @ gw[b] >= -1e-6 * np.linalg.norm(gw[b]) ** 2
 
 
-@pytest.mark.skipif(not CKPT.exists(), reason="run checkpoint not available")
+@pytest.mark.skipif(bool(_SKIP), reason=_SKIP or "-")
 @pytest.mark.parametrize("mode", ["hsic_unrolled", "hsic"])
 def test_probe_on_checkpoint(mode):
     probe = StructuralGradientProbe(CKPT, tau=1.0, device="cpu")

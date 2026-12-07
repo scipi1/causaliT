@@ -1468,14 +1468,7 @@ class AttentionLayer(nn.Module):
         # embedding gradient.
         remove_query_projection: bool = False,
         remove_key_projection: bool = False,
-        # Freeze the structural query/key projections at initialisation
-        # (``requires_grad=False``).  Because ``classify_parameters`` keeps only
-        # ``requires_grad=True`` params, a frozen projection is dropped from the
-        # structural optimiser group and the freeze PERSISTS across adaptive
-        # phase switches.  No-op for external (None) or removed (Identity)
-        # projections, which own no parameters.
-        freeze_query_projection: bool = False,
-        freeze_key_projection: bool = False,
+        # (Non-trainable projections: training.gradient_flow.fixed.)
 
 
         shared_dag_across_heads: bool = True,
@@ -1879,19 +1872,6 @@ class AttentionLayer(nn.Module):
                     f"Invalid key_projection_type='{key_projection_type}'. "
                     f"Must be one of: 'linear', 'orthogonal'"
                 )
-
-        # ---- Optional freeze of the structural Q/K projections --------------
-        # Set requires_grad=False so ``classify_parameters`` (which keeps only
-        # requires_grad=True params) drops them from the structural optimiser
-        # group; the freeze then PERSISTS across adaptive phase switches.  No-op
-        # for external (None) or removed (Identity) projections, which own no
-        # parameters.
-        if freeze_query_projection and self.query_projection is not None:
-            for _p in self.query_projection.parameters():
-                _p.requires_grad_(False)
-        if freeze_key_projection and self.key_projection is not None:
-            for _p in self.key_projection.parameters():
-                _p.requires_grad_(False)
 
         # V projection, output projection, and dropout are always per-layer.
 

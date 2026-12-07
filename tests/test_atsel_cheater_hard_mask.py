@@ -102,8 +102,6 @@ def _config(
             },
             "hard_masks_corruption_seed": None,
             "cross_control_shd": 0, "self_control_shd": 0,
-            "freeze_structural_params": False,
-            "freeze_reconstruction_params": False,
         },
     }
 

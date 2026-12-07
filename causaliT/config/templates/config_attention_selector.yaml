@@ -404,8 +404,9 @@ model:
     order_sinkhorn_iters: 20        # Sinkhorn sweeps
     order_r_init: "flat"            # "flat" | "random"
     order_existence_threshold: 0.5  # pi threshold of the hard exclusion graph
-    order_detach_exclusion: true    # false = attached soft-closure ablation
-    order_exclusion_tnorm: "min"    # soft closure t-norm (attached only)
+    # Whether the descendant exclusion is attached is set by
+    # training.gradient_flow.detach (default: detached, see below).
+    order_exclusion_tnorm: "min"    # soft closure t-norm (attached exclusion only)
     # Direction-gate temperature of the self block's antisymmetric term;
     # see experiment.dir_tau_self.
     dir_tau_self: ${experiment.dir_tau_self}
@@ -485,7 +486,7 @@ training:
   #                 minus a finite-difference mixed-Hessian correction; all
   #                 passes on fold B when hsic_cross_fit is on.  Requires
   #                 use_gradient_routing: true; mutually exclusive with
-  #                 gradient_surgery and hsic_constraint.
+  #                 hsic_constraint.
   structural_grad: "hsic"
   # Unrolled-step hyperparameters (also used by centroid_commit's
   # shadow_source: hsic_unrolled; the commit block overrides these when set).
@@ -788,7 +789,7 @@ training:
   # ``mse_cap_release_tol`` releases the cap (lambda_recon restored) when
   # the acyclic EMA falls at/below the tolerance (e.g. set it to the ALM
   # h_tol).  0.0 disables the cap (default, backward compatible).
-  # Mutually exclusive with use_gradient_routing and gradient_surgery.
+  # Mutually exclusive with use_gradient_routing.
   mse_max_acyclic_pct: 0.0
   mse_cap_release_tol: 0.0
 
@@ -836,72 +837,44 @@ training:
   # Requires lambda_hsic > 0 or lambda_score_sparse > 0 to be meaningful.
   use_gradient_routing: ${experiment.use_gradient_routing}
 
+  # --- Gradient flow (ONE schema, ONE cut point) ---
+  # Which parameter groups train and which computations send them gradient.
+  # Full reference: docs/documentation/GRADIENT_FLOW.md.
+  #   fixed        groups NEVER trainable in the run (requires_grad_(False)).
+  #                Global: a phase block cannot change it.
+  #   detach       group -> computations it receives NO gradient from (the
+  #                group still trains on the rest).  'all' = the group is left
+  #                out of the phase.  Writing this map REPLACES the default.
+  #   path_combine combination of the two order_scores path gradients
+  #                (order_loss.weight and structural_forward):
+  #                off (plain sum) | protect_weight | and (sign AND).
+  # Groups: order_scores, struct_gate (per-computation cuts), query_embed,
+  #   query_projection, key_projection, structural, reconstruction ('all' or
+  #   fixed only).
+  # Computations: structural_forward, order_loss.weight, exclusion, l0, all.
+  # Cuts act on the order-factorized selector (OrderFactorizedSelfAttention);
+  # with other attention types only 'fixed' and 'all' have an effect.
+  # Removed keys (hard error with the replacement): detach_order_mask,
+  # anti_adjacency_detach_c_residuals, order_path_surgery,
+  # freeze_structural_params, freeze_reconstruction_params,
+  # model.kwargs.order_detach_exclusion, freeze_query/key_projection,
+  # adaptive_training.<phase>.train_struct_gate / weight_path / path_surgery.
+  gradient_flow:
+    fixed: []                    # e.g. [query_projection]
+    detach:                      # default shown: exclusion detached
+      order_scores: [exclusion]
+      struct_gate: [exclusion]
+    path_combine: "off"          # quoted: bare off is YAML false (accepted too)
+
   # Oracle mode: bypass QK^T, use hard mask directly as attention weights.
   # Useful as an upper-bound reconstruction baseline.
   use_oracle_attention: false
 
 
 # ---------------------------------------------------------------------------
-# ANM staged training (cross-fit / bilevel data splits)
-# ---------------------------------------------------------------------------
-# Consumed by ``anm_alternating_trainer`` (causaliT.training.anm_staged_trainer)
-# when this config is run via the ANM entry point.  A standard single-run
-# trainer ignores this block, so it is safe to keep in the template.
-#
-# Cross-fit rationale (Double ML / DARTS style "honesty"):
-#   The reconstruction map f and the causal structure are trained on DISJOINT
-#   subsets of the training data.  The residual-independence signal (HSIC) that
-#   drives structure learning is only a valid independence test if residuals are
-#   OUT-OF-SAMPLE w.r.t. the reconstruction fit — otherwise f can memorise the
-#   very samples used to judge independence and bias edge scores toward false
-#   independence.  ``data_split_ratio`` sets the fraction assigned to the
-#   ``recon`` subset (the rest go to ``struct``); validation stays shared.
-#
-# Per-stage key ``data_split``:  "recon" | "struct" | "full"
-#   recon  — reconstruction-warmup stage trains on the recon subset.
-#   struct — structure stage trains (and measures HSIC) on the held-out subset.
-#   full   — (default) use the entire training set = classic joint behaviour.
-anm_training:
-  starting_checkpoint: null      # optional warm-start before stage 0
-  data_split_ratio: 0.5          # fraction of train samples in the "recon" subset
-
-  stages:
-    # Stage 1 — RECON WARMUP: freeze structure (Q/K + gates), fit only V/FFN/MLP
-    #           on the recon subset.
-    - name: recon_warmup
-      max_epochs: ${experiment.max_epochs}
-      lambda_hsic: 0.0
-      lambda_recon: 1.0
-      freeze_structural_params: true
-      freeze_reconstruction_params: false
-      data_split: recon
-      eval_every_n_epochs: 0
-      eval_dag: true
-      evaluation:
-        functions: []
-
-    # Stage 2 — STRUCTURAL LEARNING: freeze reconstruction, let HSIC drive the
-    #           structure on the held-out "struct" subset (out-of-sample residuals).
-    - name: struct_phase
-      max_epochs: ${experiment.max_epochs}
-      lambda_hsic: 1.0
-      lambda_recon: 0.0
-      freeze_structural_params: false
-      freeze_reconstruction_params: true
-      data_split: struct
-      eval_every_n_epochs: 0
-      eval_dag: true
-      evaluation:
-        functions:
-          - eval_train_metrics
-          - eval_attention_selector_scores
-
-
-# ---------------------------------------------------------------------------
 # Consumed by ``adaptive_trainer`` (causaliT.training.adaptive_trainer) when
-# this config is run via the ``adaptivetrain`` CLI entry point.  Unlike
-# ``anm_training`` (fixed per-stage epoch budgets, disk-chained checkpoints),
-# this runs a SINGLE in-memory pl.Trainer.fit() and switches between two
+# this config is run via the ``adaptivetrain`` CLI entry point.  It runs a
+# SINGLE in-memory pl.Trainer.fit() and switches between two
 # mutually-exclusive phases automatically by monitoring a metric:
 #
 #   * reconstruct — train reconstruction params only (structure frozen);
@@ -967,6 +940,16 @@ adaptive_training:
                                    # (struct_drop AND struct_hsic_plateau) before N
                                    # epochs — guards against early structure-learning
                                    # latency (the max_epochs cap always takes precedence)
+
+    # --- Gradient flow of this phase (optional; structure / joint only) ---
+    # REPLACES training.gradient_flow.detach / path_combine for this phase
+    # (no merge; an omitted key keeps the training-level value).  'fixed' is
+    # not allowed here.  See docs/documentation/GRADIENT_FLOW.md.
+    # gradient_flow:
+    #   detach:
+    #     order_scores: [exclusion]
+    #     struct_gate: all         # G_S left out of this phase
+    #   path_combine: and
 
     # --- Descendant-excluding HSIC, PER PHASE (optional) ---
     # Any of the ``training.hsic_descendant_*`` / ``hsic_exclude_descendants``

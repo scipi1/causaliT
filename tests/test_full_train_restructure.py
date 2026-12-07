@@ -212,37 +212,38 @@ def test_aggregation_rejects_anticausal():
 
 
 def test_trainer_freezes_g_s_per_phase():
-    """train_struct_gate: G_S frozen in joint, trainable in structure."""
+    """detach {struct_gate: all}: G_S out of joint, trainable in structure."""
     from types import SimpleNamespace
     from causaliT.training.adaptive_trainer import PhaseController
+    from causaliT.training.core import gradient_flow as gflow
     oa = _block()
     t = PhaseController.__new__(PhaseController)
-    t.joint_cfg = {"train_struct_gate": False}
+    t.config = {}
+    t.joint_cfg = {"gradient_flow": {"detach": {"struct_gate": "all"}}}
     t.struct_cfg = {}
     t.recon_cfg, t.warmup_cfg, t.final_cfg = {}, {}, {}
-    mod = SimpleNamespace(model=SimpleNamespace(order_attention=lambda: oa))
-    gate = t._struct_gate_ids(mod)
-    assert gate == {id(oa.struct_gate_logits)}
-    assert t._train_struct_gate("joint") is False
-    assert t._train_struct_gate("structure") is True
-    assert t._train_struct_gate("warmup") is False
+    mod = SimpleNamespace(model=oa, gradient_flow_base=gflow.resolve_training({}))
+    struct = [oa.order_scores, oa.struct_gate_logits]
+
+    def trainable(phase):
+        cfg = t._phase_flow(mod, phase)
+        return t._phase_trainable(mod, phase, cfg, struct, [])
+    assert id(oa.struct_gate_logits) not in trainable("joint")
+    assert id(oa.order_scores) in trainable("joint")
+    assert id(oa.struct_gate_logits) in trainable("structure")
+    assert not trainable("warmup")
 
 
-def test_full_train_config_loads():
-    """experiments/6_INVESTIGATIONS/FULL_TRAIN/full_train_v1 parses."""
+def test_legacy_full_train_config_is_rejected():
+    """Pre-gradient_flow FULL_TRAIN configs fail fast with the replacement."""
     from pathlib import Path
     from omegaconf import OmegaConf
     from causaliT.training.adaptive_trainer import PhaseController
-    from causaliT.training.structural_losses import AntiAdjacencyConfig
     p = (Path(__file__).resolve().parents[1] / "experiments" / "6_INVESTIGATIONS"
          / "FULL_TRAIN" / "full_train_v1" / "config.yaml")
     cfg = OmegaConf.to_container(OmegaConf.load(p), resolve=True)
-    pc = PhaseController(cfg, data_dir=".", save_dir=".", cluster=False)
-    assert pc.schedule == ["warmup", "joint", "alternate"]
-    assert pc._stage_policy["structure"]["gate_opt"] == "gated"
-    assert pc._train_struct_gate("joint") is False
-    aa = AntiAdjacencyConfig.from_config(cfg["training"])
-    assert aa.on and not aa.anticausal
+    with pytest.raises(ValueError, match="was removed: use"):
+        PhaseController(cfg, data_dir=".", save_dir=".", cluster=False)
 
 
 def test_directional_free_uses_same_combination():

@@ -15,6 +15,10 @@
 #   reconstruction parameter groups, so exactly one group trains per phase.
 #   Both SingleCausalForecaster and AttentionSelectorForecaster expose
 #   ``_structural_params`` / ``_reconstruction_params`` only in this mode.
+#   Per phase, the trainable set is: the phase type (structure params in
+#   structure / joint, reconstruction params in reconstruct / warmup / final /
+#   joint) minus ``training.gradient_flow.fixed`` minus the groups the phase
+#   detaches with ``all`` (docs/documentation/GRADIENT_FLOW.md).
 #
 # RECONSTRUCTION METRICS (order-factorized selector)
 #   Every reconstruction metric (*_loss_x, *_x_mae, *_x_rmse, *_x_r2*,
@@ -125,6 +129,7 @@ adaptive_training:
     lambda_l0: 0.0                 # default 0: node selection waits for order
                                    # (any lambda_* / kappa can be overridden;
                                    # needs structural_grad != hsic_unrolled)
+    # gradient_flow: {...}         # optional, same schema as structure below
 
   start_phase: reconstruct         # "reconstruct" (warm up predictor first) or
                                    # "structure" (legacy; ignored by schedule)
@@ -203,11 +208,17 @@ adaptive_training:
     gate_sampling: soft            # soft | hard (ST Bernoulli of learned pi)
     order_sampling: soft           # soft (Sinkhorn) | hard | hard_st | none
 
-    # Order weight path + surgery of this phase (also valid in joint).
-    # Missing keys fall back to training.detach_order_mask /
-    # training.order_path_surgery.  Not supported with order_loss.anticausal.
-    # weight_path: true            # order loss also differentiates through M
-    # path_surgery: and            # off | protect_weight | and (sign AND)
+    # Gradient flow of this phase (also valid in joint; nowhere else).
+    # REPLACES training.gradient_flow.detach / path_combine for the phase
+    # (no merge; an omitted key keeps the training-level value).  'fixed' is
+    # global and not allowed here.  Every structure/joint phase of the
+    # schedule is validated at startup.  See docs/documentation/GRADIENT_FLOW.md.
+    # Replaces the removed train_struct_gate / weight_path / path_surgery.
+    # gradient_flow:
+    #   detach:
+    #     order_scores: [exclusion]  # weight path live (no order_loss.weight)
+    #     struct_gate: all           # G_S left out of this phase
+    #   path_combine: and            # off | protect_weight | and (sign AND)
 
     # Loss weights applied when ENTERING the structure phase.  Any key starting
     # with "lambda" is set as an attribute on the module.  For

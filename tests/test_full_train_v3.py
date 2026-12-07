@@ -115,7 +115,7 @@ def _agg_surgery_forecaster():
         anti_adjacency_nd="hard", anti_adjacency_null="per_pair",
         anti_adjacency_aggregation="row_max_rest", hsic_cross_fit=True,
         aggregate_minibatches=True, separate_structure_forward=True,
-        detach_order_mask=False, order_path_surgery=True)
+        gradient_flow={"path_combine": "protect_weight"})
     m._xfit_loader = [batch]
     m.config.setdefault("adaptive_training", {}).setdefault(
         "structure", {})["order_sampling"] = "hard_st"
@@ -177,8 +177,11 @@ def test_aggregation_surgery_rejects_joint_test(detach):
     """Joint test + surgery stays rejected (surgery needs a live mask,
     aggregated joint needs a detached one)."""
     from test_order_factorized_modes import _dual_forecaster
+    detach_map = ({"order_scores": ["order_loss.weight", "exclusion"]} if detach
+                  else {"order_scores": ["exclusion"]})
     with pytest.raises(ValueError):
         _dual_forecaster(anti_adjacency_nd="hard", anti_adjacency_test="joint",
                          hsic_cross_fit=True, aggregate_minibatches=True,
-                         separate_structure_forward=True, detach_order_mask=detach,
-                         order_path_surgery=True)
+                         separate_structure_forward=True,
+                         gradient_flow={"detach": detach_map,
+                                        "path_combine": "protect_weight"})

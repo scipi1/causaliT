@@ -65,12 +65,19 @@ codebase layout ROW = CHILD, COL = PARENT, i.e. the transpose.
 Noise is GLOBAL: drawn once per gradient step by :meth:`resample` and reused
 by every forward in that step.  Eval mode is deterministic.
 
-Descendant exclusion
-====================
-* Detached (default): ``score_tensor_for_sparsity`` is the step's sampled
-  edge (eval: thresholded), child <- parent.
-* Attached (ablation): :meth:`soft_descendant_scores` returns the
-  differentiable soft closure of the relaxed ``pi_S * M``.
+Gradient-flow cuts (``training.gradient_flow.detach``)
+====================================================
+:meth:`set_detach_plan` installs ``(group, computation)`` pairs; the
+order mask M (group ``order_scores``) and pi_S (group ``struct_gate``) are
+detached where each computation consumes them (see
+``causaliT.training.core.gradient_flow``):
+
+* ``structural_forward``: the applied structural edge E (hence residuals);
+* ``order_loss.weight``: ``_last_M`` / ``_last_pi`` read by the order loss;
+* ``exclusion``: :meth:`soft_descendant_scores` (soft closure of pi_S * M);
+* ``l0``: the L0 penalty.
+
+``score_tensor_for_sparsity`` is always the step's hard (detached) edge.
 """
 
 from typing import Dict, Optional
@@ -162,8 +169,6 @@ class OrderFactorizedSelfAttention(BKDMixin, nn.Module):
         order_r_init: ``"flat"`` (zeros) or ``"random"`` (N(0, 0.01^2)).
         order_existence_threshold: ``pi`` threshold, in (0, 1), for the hard
             existence evidence of the exclusion graph and eval hard graphs.
-        order_detach_exclusion: Detached hard exclusion (True) or attached
-            soft closure (False, ablation).  Read by the forecaster.
         order_exclusion_tnorm: T-norm of the soft closure (``"min"``/``"prod"``).
         recon_gate_opt: ``G_R`` (``adaptive_training.recon.gate_opt``):
             ``"gated"`` (Hard-Concrete mixing gate) or ``"none"``
@@ -199,7 +204,6 @@ class OrderFactorizedSelfAttention(BKDMixin, nn.Module):
         order_sinkhorn_iters: int = 20,
         order_r_init: str = "flat",
         order_existence_threshold: float = 0.5,
-        order_detach_exclusion: bool = True,
         order_exclusion_tnorm: str = "min",
         recon_gate_opt: str = "gated",
         struct_gate_opt: str = "none",
@@ -305,8 +309,11 @@ class OrderFactorizedSelfAttention(BKDMixin, nn.Module):
             self._perm_tau = float(order_tau)
         self.sinkhorn_iters = int(order_sinkhorn_iters)
         self.existence_threshold = float(order_existence_threshold)
-        self.detach_exclusion = bool(order_detach_exclusion)
         self.exclusion_tnorm = str(order_exclusion_tnorm)
+        # Gradient-flow cuts: (group, computation) pairs (set_detach_plan).
+        # Default = the training-level default (exclusion detached).
+        self.detach_plan = frozenset({("order_scores", "exclusion"),
+                                      ("struct_gate", "exclusion")})
         self.recon_gate_opt = str(recon_gate_opt)
         self.struct_gate_opt = str(struct_gate_opt)
         self.recon_selector_on = recon_on
@@ -375,8 +382,12 @@ class OrderFactorizedSelfAttention(BKDMixin, nn.Module):
         self.last_applied_A: Optional[torch.Tensor] = None
         self.last_sinkhorn_err: float = 0.0
         self.last_score_gap: float = 0.0
+        # Order-loss view (cut per ``order_loss.weight``) and the uncut
+        # tensors (re-cut per computation, e.g. the exclusion).
         self._last_pi: Optional[torch.Tensor] = None
         self._last_M: Optional[torch.Tensor] = None
+        self._last_pi_raw: Optional[torch.Tensor] = None
+        self._last_M_raw: Optional[torch.Tensor] = None
         self._last_M_hard: Optional[torch.Tensor] = None
         # M_actual of the last forward (source -> target, detached): soft
         # (relaxed order x G_S existence) and the step's hard sample.
@@ -601,6 +612,21 @@ class OrderFactorizedSelfAttention(BKDMixin, nn.Module):
         """Set the deterministic existence offset (adaptive-trainer drift)."""
         self.edge_offset = float(value)
 
+    def set_detach_plan(self, pairs) -> None:
+        """Install the gradient-flow cuts: ``(group, computation)`` pairs with
+        group in {order_scores, struct_gate} (others are ignored here)."""
+        self.detach_plan = frozenset((str(g), str(c)) for g, c in pairs
+                                     if g in ("order_scores", "struct_gate"))
+
+    def _cut(self, M: torch.Tensor, pi: torch.Tensor, computation: str):
+        """``(M, pi_S)`` as seen by ``computation``: each detached when its
+        group is cut there.  The ONLY place a configured cut is applied."""
+        if ("order_scores", computation) in self.detach_plan:
+            M = M.detach()
+        if ("struct_gate", computation) in self.detach_plan:
+            pi = pi.detach()
+        return M, pi
+
     def resample(self, generator: Optional[torch.Generator] = None) -> None:
         """Draw the global structural noise for ONE gradient step.
 
@@ -805,11 +831,14 @@ class OrderFactorizedSelfAttention(BKDMixin, nn.Module):
 
         # Edge of THIS step (source -> target).  Training: G_S x order
         # combined and sampled per ``combine``; eval: thresholded existence
-        # x noiseless hard order.
+        # x noiseless hard order.  The structural forward consumes (M, pi_S)
+        # through the configured ``structural_forward`` cut; the random draw
+        # depends on values only, so cutting never changes the sampled edge.
+        M_e, pi_e = self._cut(M, pi_S, "structural_forward") if is_struct else (M, pi_S)
         if self.training:
-            prob, edge_draw = self._combine_edge(pi_S, M, M_hard, noise)
+            prob, edge_draw = self._combine_edge(pi_e, M_e, M_hard, noise)
         else:
-            prob, edge_draw = pi_S * M_hard, None
+            prob, edge_draw = pi_e * M_hard, None
         edge_hard = edge_draw if edge_draw is not None else self._eval_edge(pi_S, M_hard)
 
         # Applied structure mask (source -> target).
@@ -822,7 +851,7 @@ class OrderFactorizedSelfAttention(BKDMixin, nn.Module):
             elif osamp == "hard":
                 E = edge_hard
             else:                                           # none
-                E = pi_S
+                E = pi_e
         else:
             # Recon forwards never train the order or G_S.
             if osamp == "random":
@@ -891,13 +920,16 @@ class OrderFactorizedSelfAttention(BKDMixin, nn.Module):
             pi_l0 = pi_S
         else:
             pi_l0 = torch.zeros_like(off)
+        pi_l0 = self._cut(M, pi_l0, "l0")[1]
         if hm is not None:
             A, posterior, excl, pi_l0 = A * hm, posterior * hm, excl * hm, pi_l0 * hm
         l0_penalty = torch.triu(pi_l0, diagonal=1).sum()
 
         self.score_tensor_for_sparsity = excl.detach()      # hard graph
-        self._last_pi = pi_S
-        self._last_M = M
+        # Order-loss view: the weight path reads _last_M (cut per
+        # ``order_loss.weight``); the exclusion re-cuts in soft_descendant_scores.
+        self._last_M_raw, self._last_pi_raw = M, pi_S
+        self._last_M, self._last_pi = self._cut(M, pi_S, "order_loss.weight")
         self._last_M_hard = M_hard.detach()
         with torch.no_grad():
             self.last_sinkhorn_err = float(torch.maximum(
@@ -943,8 +975,15 @@ class OrderFactorizedSelfAttention(BKDMixin, nn.Module):
         """
         if self._last_pi is None or self._last_M is None:
             raise RuntimeError("soft_descendant_scores() called before forward().")
-        post = (self._last_pi * self._last_M).transpose(0, 1)
+        M, pi = self._cut(self._last_M_raw, self._last_pi_raw, "exclusion")
+        post = (pi * M).transpose(0, 1)
         return soft_transitive_closure(post, tnorm=self.exclusion_tnorm, hops=None)
+
+    @property
+    def exclusion_attached(self) -> bool:
+        """True when the exclusion carries a gradient to some group."""
+        return not {("order_scores", "exclusion"),
+                    ("struct_gate", "exclusion")} <= self.detach_plan
 
     @torch.no_grad()
     def sample_graphs(
@@ -1044,7 +1083,7 @@ class OrderFactorizedSelfAttention(BKDMixin, nn.Module):
             f"stage={self.stage}, order_sampling={self.order_sampling}, "
             f"recon_gate_opt={self.recon_gate_opt}, struct_gate_opt={self.struct_gate_opt}, "
             f"combine={self.combine}, "
-            f"detach_exclusion={self.detach_exclusion}, "
+            f"detach_plan={sorted(self.detach_plan)}, "
             f"gate_mode={self.gate_mode}, "
             f"orientation={self.orientation})"
         )

@@ -44,8 +44,6 @@ def _fm(oa, **overrides):
     for key in list(overrides):
         if key.startswith('anti_adjacency_'):
             aa[key[len('anti_adjacency_'):]] = overrides.pop(key)
-    if 'anticausal_selector_grad' in overrides:
-        aa['selector_grad'] = overrides.pop('anticausal_selector_grad')
     base = dict(
         model=SimpleNamespace(training=True, order_attention=lambda: oa, modules=lambda: [oa]),
         separate_structure_forward=False, config={},

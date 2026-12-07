@@ -127,8 +127,8 @@ def protect_weight(weight, residual):
     return residual
 
 
-# Order-path surgery rules (training.order_path_surgery / per-stage
-# adaptive_training.<phase>.path_surgery).  'off' = plain sum g_w + g_r.
+# Order-path combination rules (training.gradient_flow.path_combine /
+# adaptive_training.<phase>.gradient_flow.path_combine).  'off' = g_w + g_r.
 PATH_SURGERY_RULES = ("off", "protect_weight", "and")
 
 

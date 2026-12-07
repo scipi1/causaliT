@@ -272,16 +272,18 @@ class StructuralGradientProbe:
         """Unrolled HSIC gradient split into weight (through the order mask M,
         residual HSIC detached) and residual (M detached) paths.
 
-        Path surgery is switched on and M is re-attached for the probe, so the
-        split exists even for runs trained with ``detach_order_mask: true``
-        (whose real gradient is the residual path only).
+        A flow with both order paths live and the path split on is installed
+        for the probe, so the split exists even for runs trained with a
+        detached weight or residual path.  The run's flow is restored after.
         """
         import dataclasses
         m = self.model
-        aa = m.anti_adjacency
-        saved = (m.order_path_surgery, aa)
-        m.order_path_surgery = True
-        m.anti_adjacency = dataclasses.replace(aa, detach_order_mask=False, detach_c=False)
+        saved = m.gradient_flow
+        detach = {g: frozenset(c - {"order_loss.weight", "structural_forward"})
+                  for g, c in saved.detach.items()}
+        m.set_gradient_flow(dataclasses.replace(
+            saved, detach={g: c for g, c in detach.items() if c},
+            path_combine="protect_weight"))
         try:
             m.set_structural_grad("hsic_unrolled")
             m._joint_struct_loader = [xfit]
@@ -290,7 +292,7 @@ class StructuralGradientProbe:
             m._step(main, stage="train")
             g_w, g_r = m._darts_second_order_grads(xfit[0], xfit[1], self.struct, paths=True)
         finally:
-            m.order_path_surgery, m.anti_adjacency = saved
+            m.set_gradient_flow(saved)
         scale = m.lambda_hsic * (1.0 - m.lambda_struct_recon)
         z = lambda g, p: torch.zeros_like(p) if g is None else scale * g.detach().clone()
         return {"weight": [z(g, p) for g, p in zip(g_w, self.struct)],

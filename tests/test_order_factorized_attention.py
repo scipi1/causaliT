@@ -212,7 +212,8 @@ def test_collider_exclusion_sources_fully_excluded():
 
 def test_attached_soft_mask_has_gradient_detached_does_not():
     q, k, v = _qk()
-    m = _module(order_detach_exclusion=False)
+    m = _module()
+    m.set_detach_plan(set())                     # exclusion attached
     m.train()
     m.resample(torch.Generator().manual_seed(0))
     m(q, k, v)

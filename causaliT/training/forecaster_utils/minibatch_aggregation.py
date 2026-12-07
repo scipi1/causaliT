@@ -13,7 +13,9 @@ surrogate's (+ the order-mask path with H frozen when M is not detached).
 
 Supported: anti_adjacency_mode=causal_only, nd=hard, null per_pair|global,
 transform linear|log_ratio, ratio floor/cap, terms causal|both, test
-pairwise|joint (joint requires detach_order_mask).
+pairwise|joint (joint requires gradient_flow.detach
+{order_scores: [order_loss.weight]}).  Gradient-flow cuts are applied by the
+model before the aggregator is called (the residuals / M arrive cut).
 """
 
 from typing import Any, Dict, Optional
