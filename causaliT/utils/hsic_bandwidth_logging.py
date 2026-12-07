@@ -49,6 +49,11 @@ def log_residual_bandwidths(method):
         loggers = getattr(trainer, "loggers", None)
         if not loggers or not getattr(trainer, "is_global_zero", True):
             return method(self, *args, **kwargs)
+        # Logged straight to the loggers (not via self.log): apply the
+        # training.log_level gate here (research-level diagnostics).
+        wants = getattr(self, "wants", None)
+        if callable(wants) and not wants("train/hsic_sigma_res/x"):
+            return method(self, *args, **kwargs)
         bound = sig.bind(self, *args, **kwargs)
         stage = bound.arguments.get("stage", "train" if self.training else "val")
         events = {}

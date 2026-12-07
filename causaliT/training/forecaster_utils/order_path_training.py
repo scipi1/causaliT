@@ -1,7 +1,51 @@
-"""Independent forward policies and weight-protected order-score surgery."""
+"""Independent forward policies and weight-protected order-score surgery.
+
+Policy source of truth (set once per phase by the adaptive trainer, or at
+model build time):
+
+* ``model.structure_order_sampling``: sampling of every structural forward
+  (``adaptive_training.structure.order_sampling``; soft | hard_st).
+* ``model.reconstruction_order_sampling``: sampling of reconstruction
+  forwards in the current phase (none | random | guided | ...).
+* ``model.prediction_policy``: which of the two the PREDICTION forward of
+  the current phase uses ("recon" | "structure").  All reconstruction
+  metrics are computed on that prediction (Y_hat = f(X)).
+
+Call sites use :func:`structural_forward` / :func:`prediction_forward`
+instead of reading the config themselves.
+"""
 from contextlib import contextmanager
 
 import torch
+
+PREDICTION_POLICIES = ("recon", "structure")
+
+
+def structure_sampling(model):
+    """Structural forward sampling of ``model`` (default: soft)."""
+    sampling = getattr(model, 'structure_order_sampling', 'soft')
+    return sampling if sampling in ('soft', 'hard_st') else 'soft'
+
+
+def structural_forward(model):
+    """Context of a structural forward under the model's structure sampling."""
+    return forward_policy(model, structural=True, order_sampling=structure_sampling(model))
+
+
+def prediction_is_structural(model):
+    """True when the current phase predicts with the structural forward."""
+    policy = getattr(model, 'prediction_policy', 'recon')
+    if policy not in PREDICTION_POLICIES:
+        raise ValueError(f"prediction_policy must be one of {PREDICTION_POLICIES}, "
+                         f"got {policy!r}.")
+    return policy == 'structure'
+
+
+def prediction_forward(model):
+    """Context of THE prediction forward of the current phase."""
+    if prediction_is_structural(model):
+        return structural_forward(model)
+    return forward_policy(model, structural=False)
 
 
 @contextmanager
@@ -81,3 +125,33 @@ def protect_weight(weight, residual):
     if dot < 0 and norm2 > 1e-24:
         return residual - dot / norm2 * weight
     return residual
+
+
+# Order-path surgery rules (training.order_path_surgery / per-stage
+# adaptive_training.<phase>.path_surgery).  'off' = plain sum g_w + g_r.
+PATH_SURGERY_RULES = ("off", "protect_weight", "and")
+
+
+def combine_paths(weight, residual, rule):
+    """Combine the weight- and residual-path gradients of the order scores.
+
+    Rules:
+        off             g_w + g_r (plain sum)
+        protect_weight  g_w + protect_weight(g_w, g_r) (global, one-sided)
+        and             element-wise AND: an entry moves only where both
+                        paths push it in the same direction (sign(g_w) ==
+                        sign(g_r)), by g_w + g_r; disagreeing entries get 0.
+                        Each kept entry descends both path losses (first
+                        order), so neither path loss is increased.
+
+    Returns ``(gradient, agree_frac)``; ``agree_frac`` is the fraction of
+    kept entries for ``and`` and None otherwise.
+    """
+    if rule == "off":
+        return weight + residual, None
+    if rule == "protect_weight":
+        return weight + protect_weight(weight, residual), None
+    if rule == "and":
+        agree = (torch.sign(weight) == torch.sign(residual)).to(weight.dtype)
+        return agree * (weight + residual), agree.mean()
+    raise ValueError(f"path surgery rule must be one of {PATH_SURGERY_RULES}, got {rule!r}.")

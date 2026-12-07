@@ -35,6 +35,7 @@ def test_production_backward(enabled):
                          log=lambda *a, **kw: None,
                          manual_backward=lambda value: value.backward())
     fm._causal_reference_backward = lambda value: AttentionSelectorForecaster._causal_reference_backward(fm, value)
+    fm._combine_order_paths = lambda gw, gr: AttentionSelectorForecaster._combine_order_paths(fm, gw, gr)
     gcw = torch.tensor([1., 0.])
     gcr = torch.tensor([-2., 3.])
     reference = gcw + protect_weight(gcw, gcr)
@@ -98,7 +99,9 @@ def test_anticausal_loss_owns_policy_and_logs_signed_terms(training, terms):
     oa._last_M = torch.sigmoid(torch.randn(4, 4, requires_grad=True))
     oa._last_pi = torch.ones(4, 4)
     target, residual = torch.randn(12, 4), torch.randn(12, 4)
-    model = SimpleNamespace(training=training, order_attention=lambda: oa, modules=lambda: [oa])
+    # Structural sampling lives on the model (single source of truth).
+    model = SimpleNamespace(training=training, order_attention=lambda: oa, modules=lambda: [oa],
+                            structure_order_sampling='hard_st')
     calls = []
     def reverse(S, X, overrides, orientation):
         calls.append(orientation)

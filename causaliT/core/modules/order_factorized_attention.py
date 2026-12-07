@@ -37,8 +37,10 @@ Stage policy (``set_stage_policy(stage, gate_sampling, order_sampling)``):
 * ``stage="recon"``: ``A = G_R * E_R``, ``E_R`` = recon order mask
   (``none`` | ``hard`` | ``soft`` | ``oriented`` | ``random`` | ``guided``),
   never trained here. Random uses a uniform order independent of scores.
-  Guided mixes uniform and learned hard orders with phase-local recon_p_random;
-  evaluation uses the noiseless learned order. Random and guided bypass BKD.
+  Guided mixes a uniform order (prob. phase-local recon_p_random) with the
+  learned edge: with G_S on, the step's sampled G_S x order edge (eval: the
+  thresholded edge), i.e. the parent sets the structure stage tests; with
+  G_S off, the full learned hard order. Random and guided bypass BKD.
 * ``stage="structure"``: ``A = G_R.detach() * E`` with ``E`` the structural
   edge per ``order_sampling``: ``soft`` (= prob), ``hard_st`` (sampled,
   straight-through), ``hard`` (sampled, detached) or ``none`` (= pi_S).
@@ -828,7 +830,15 @@ class OrderFactorizedSelfAttention(BKDMixin, nn.Module):
             elif osamp == "guided":
                 self.last_recon_random = bool(
                     self.training and noise["recon_choice"] < self.recon_p_random)
-                E = self.random_reconstruction_mask() if self.last_recon_random else M_hard
+                if self.last_recon_random:
+                    E = self.random_reconstruction_mask()
+                elif self.struct_selector_on:
+                    # Regress on the G_S x order edge the structure stage
+                    # tests (training: this step's detached draw; eval:
+                    # thresholded edge).
+                    E = edge_hard
+                else:
+                    E = M_hard
             elif osamp == "soft":
                 E = M.detach()
             elif osamp in ("hard", "oriented"):

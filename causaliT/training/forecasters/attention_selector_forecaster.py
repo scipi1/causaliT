@@ -185,6 +185,9 @@ from causaliT.training.forecaster_utils.interference_utils import (
 logger = logging.getLogger(__name__)
 
 
+from causaliT.training.forecaster_utils.metric_levels import apply_level_flags
+
+
 class AttentionSelectorForecaster(pl.LightningModule):
 
     """
@@ -202,6 +205,14 @@ class AttentionSelectorForecaster(pl.LightningModule):
         super().__init__()
 
         self.config = config
+        # Logging level (training.log_level: minimal | standard | research).
+        # Resolved FIRST: it sets the defaults of the legacy diagnostic flags
+        # (log_hsic_rows, log_dag_metrics, ...) read further below; explicit
+        # flag values in the config override the level.
+        from causaliT.training.forecaster_utils import metric_levels
+        apply_level_flags(config)
+        self.log_level = metric_levels.resolve_level(config.get("training"))
+        self._required_metrics = frozenset(metric_levels.required_metrics(config))
         # Kept for lazily loaded ground-truth artifacts (oracle combined mask,
         # oracle_shd GT buffer); None on the checkpoint-loading path.
         self._data_dir = data_dir
@@ -2071,6 +2082,31 @@ class AttentionSelectorForecaster(pl.LightningModule):
         return float(self.hsic_log_epsilon)
 
     # ------------------------------------------------------------------
+    # Logging level filter
+    # ------------------------------------------------------------------
+    def log(self, name, value, *args, **kwargs):
+        """``LightningModule.log`` filtered by ``training.log_level``.
+
+        Single gate for every metric of this module, its callbacks and the
+        phase controller (they all log through ``pl_module.log``).  Monitors
+        read back by callbacks are always kept (metric_levels.required_metrics).
+        """
+        level = getattr(self, "log_level", None)
+        if level is not None:
+            from causaliT.training.forecaster_utils.metric_levels import allowed
+            if not allowed(name, level, getattr(self, "_required_metrics", ())):
+                return
+        return super().log(name, value, *args, **kwargs)
+
+    def wants(self, name: str) -> bool:
+        """True when ``name`` would be logged (skip expensive diagnostics)."""
+        level = getattr(self, "log_level", None)
+        if level is None:
+            return True
+        from causaliT.training.forecaster_utils.metric_levels import allowed
+        return allowed(name, level, getattr(self, "_required_metrics", ()))
+
+    # ------------------------------------------------------------------
     # Common step
     # ------------------------------------------------------------------
 
@@ -2085,7 +2121,12 @@ class AttentionSelectorForecaster(pl.LightningModule):
             )
 
     def _log_conditioning_gap(self, baseline, conditioned, target, n_source):
-        """Compare existing validation forwards without changing their state."""
+        """Compare two existing forwards without changing their state.
+
+        No longer called from ``_step``: the logged reconstruction metrics
+        are computed on the phase's prediction forward.  Kept for offline
+        diagnostics (see evaluation.eval_funs.conditioning_gap).
+        """
         errors = {}
         for name, prediction in (("baseline", baseline), ("conditioned", conditioned)):
             residual = prediction.detach().squeeze(-1) - target.detach()
@@ -2120,9 +2161,15 @@ class AttentionSelectorForecaster(pl.LightningModule):
             x_val = torch.cat([S[:, :, self.val_idx], x_val], dim=1)   # (B, N)
 
         # Forward Ã¢â‚¬â€ returns (pred_x, attention_weights, aux_dict)
+        # Prediction forward: Y_hat = f(X) under THE policy of the current
+        # phase (model.prediction_policy).  Every reconstruction metric below
+        # (loss_x, mae, rmse, r2, per-node mse) is a function of this Y_hat.
+        pred_structural = False
         if getattr(self, 'separate_structure_forward', False):
-            from causaliT.training.forecaster_utils.order_path_training import forward_policy
-            with forward_policy(self.model, structural=False):
+            from causaliT.training.forecaster_utils.order_path_training import (
+                prediction_forward, prediction_is_structural)
+            pred_structural = prediction_is_structural(self.model)
+            with prediction_forward(self.model):
                 pred_x, attention_weights, aux = self.forward(S, X)
                 oa = self.model.order_attention()
                 if stage == "train" and oa.order_sampling == "guided":
@@ -2167,7 +2214,7 @@ class AttentionSelectorForecaster(pl.LightningModule):
                 self.log(f'{stage}_recon_r2_{name}', r2(prediction, x_target),
                          on_step=False, on_epoch=True)
             loss_x = 0.5 * (loss_x + loss_a)
-        if stage == "val":
+        if stage == "val" and self.wants("val_mse_X1"):
             self._log_nodewise_validation_mse(
                 pred_x, x_target, S.shape[1] if self.homogeneous_nodes else 0,
             )
@@ -2220,19 +2267,18 @@ class AttentionSelectorForecaster(pl.LightningModule):
             if self.homogeneous_nodes:
                 x_val_h = torch.cat([S_h[:, :, self.val_idx], x_val_h], dim=1)
             if getattr(self, 'separate_structure_forward', False):
-                from causaliT.training.forecaster_utils.order_path_training import forward_policy
-                sampling = self.config.get('adaptive_training', {}).get(
-                    'structure', {}).get('order_sampling', 'soft')
-                with forward_policy(self.model, structural=True, order_sampling=sampling):
-                    pred_h = self.forward(S_h, X_h)[0]
+                if pred_structural and S_h is S and X_h is X:
+                    # Same rows, same (structural) policy: the prediction
+                    # forward already is the structural residual forward.
+                    pred_h = pred_x
+                else:
+                    from causaliT.training.forecaster_utils.order_path_training import (
+                        structural_forward)
+                    with structural_forward(self.model):
+                        pred_h = self.forward(S_h, X_h)[0]
             else:
                 pred_h = self.forward(S_h, X_h)[0]
             target_h = torch.nan_to_num(x_val_h)
-            if stage == "val" and getattr(self, "separate_structure_forward", False):
-                self._log_conditioning_gap(
-                    pred_x, pred_h, target_h,
-                    S.shape[1] if self.homogeneous_nodes else 0,
-                )
             residuals = target_h.squeeze() - pred_h.squeeze()
             if self.homogeneous_nodes:
                 combined_source = target_h.squeeze()
@@ -4686,6 +4732,22 @@ class AttentionSelectorForecaster(pl.LightningModule):
         for param, correction in zip(params, corrections):
             param.grad.add_(scale.detach() * correction)
 
+    def _combine_order_paths(self, gw: torch.Tensor, gr: torch.Tensor) -> torch.Tensor:
+        """Combine the order-score path gradients with ``order_path_rule``
+        (see ``order_path_training.combine_paths``) and log path stats."""
+        from causaliT.training.forecaster_utils.order_path_training import combine_paths
+        combined, agree = combine_paths(
+            gw, gr, getattr(self, 'order_path_rule', 'protect_weight'))
+        self.log('path/cosine', (gw * gr).sum() /
+                 (gw.norm() * gr.norm()).clamp_min(1e-24), on_epoch=True)
+        self.log('path/conflict', ((gw * gr).sum() < 0).float(), on_epoch=True)
+        self.log('path/weight_norm', gw.norm(), on_epoch=True)
+        self.log('path/residual_norm', gr.norm(), on_epoch=True)
+        self.log('path/correction_norm', (combined - gw - gr).norm(), on_epoch=True)
+        if agree is not None:
+            self.log('path/agree_frac', agree, on_epoch=True)
+        return combined
+
     def _structural_backward(self, loss_structural: torch.Tensor) -> None:
         """Structural backward (with optional order path surgery).
 
@@ -4707,20 +4769,15 @@ class AttentionSelectorForecaster(pl.LightningModule):
             if getattr(self, 'order_anticausal_surgery', False):
                 self._causal_reference_backward(loss_structural)
                 return
-            from causaliT.training.forecaster_utils.order_path_training import protect_weight
             gw, = torch.autograd.grad(self._c_weight_loss, scores, retain_graph=True)
             gr, = torch.autograd.grad(self._c_residual_loss, scores, retain_graph=True)
             scale, = torch.autograd.grad(loss_structural, self._c_path_loss,
                                          retain_graph=True)
-            corrected = protect_weight(gw, gr)
-            self.log('path/cosine', (gw * gr).sum() /
-                     (gw.norm() * gr.norm()).clamp_min(1e-24), on_epoch=True)
-            self.log('path/conflict', ((gw * gr).sum() < 0).float(), on_epoch=True)
-            self.log('path/weight_norm', gw.norm(), on_epoch=True)
-            self.log('path/residual_norm', gr.norm(), on_epoch=True)
-            self.log('path/correction_norm', (corrected - gr).norm(), on_epoch=True)
+            combined = self._combine_order_paths(gw, gr)
             self.manual_backward(loss_structural)
-            scores.grad.add_(scale.detach() * (corrected - gr).detach())
+            # The fused backward applied scale * (gw + gr): swap it for the
+            # combined gradient of the configured rule.
+            scores.grad.add_(scale.detach() * (combined - gw - gr).detach())
             return
         self.manual_backward(loss_structural)
 
@@ -4771,6 +4828,63 @@ class AttentionSelectorForecaster(pl.LightningModule):
             # Fresh 'every' cadence for the unrolled passes.
             self._unrolled_step_count = 0
         self.structural_grad = mode
+
+    @staticmethod
+    def _parse_path_surgery(value, where: str) -> str:
+        """Normalize a path-surgery setting: bool (legacy, true =
+        protect_weight) or one of ``PATH_SURGERY_RULES``."""
+        from causaliT.training.forecaster_utils.order_path_training import PATH_SURGERY_RULES
+        if value is None or value is False:
+            return 'off'
+        if value is True:
+            return 'protect_weight'
+        value = str(value)
+        if value not in PATH_SURGERY_RULES:
+            raise ValueError(f'{where} must be a bool or one of {PATH_SURGERY_RULES}, '
+                             f'got {value!r}.')
+        return value
+
+    def _validate_order_path_mode(self, weight_path: bool, rule: str) -> None:
+        """Check an order-path mode (weight path on/off, surgery rule).
+
+        Shared by the startup parse and set_order_path_mode, so a per-phase
+        switch is held to the same requirements as the training-level value.
+        """
+        aa = self.anti_adjacency
+        if rule != 'off' and (not getattr(self, 'separate_structure_forward', False)
+                              or not weight_path or aa.detach_c):
+            raise ValueError('Path surgery requires separate forwards and both C paths '
+                             'active (weight path on, detach_c_residuals false).')
+        if (weight_path and getattr(self, 'aggregate_minibatches', False)
+                and aa.test == 'joint'):
+            raise ValueError('aggregate_minibatches with test=joint requires '
+                             'the weight path off (detach_order_mask=true).')
+
+    def set_order_path_mode(self, weight_path: bool, surgery) -> None:
+        """Switch the order weight path and its surgery at runtime.
+
+        Called by the adaptive trainer on entry to a structure-training
+        phase.  ``weight_path``: the order loss differentiates through the
+        order mask M (test set); False detaches M (= detach_order_mask).
+        ``surgery``: off | protect_weight | and (bool accepted, see
+        _parse_path_surgery); combines the weight- and residual-path
+        gradients of the order scores.  Not supported with the anti-causal
+        order loss (fixed coupled surgery).
+        """
+        import dataclasses
+        weight_path = bool(weight_path)
+        rule = self._parse_path_surgery(surgery, 'path_surgery')
+        aa = self.anti_adjacency
+        if aa.anticausal:
+            raise ValueError('Per-stage weight_path / path_surgery is not supported '
+                             'with training.order_loss.anticausal.')
+        self._validate_order_path_mode(weight_path, rule)
+        if (weight_path, rule) != (not aa.detach_order_mask, self.order_path_rule):
+            logger.info('order path mode switched: weight_path %s -> %s, surgery %s -> %s',
+                        not aa.detach_order_mask, weight_path, self.order_path_rule, rule)
+        self.anti_adjacency = dataclasses.replace(aa, detach_order_mask=not weight_path)
+        self.order_path_rule = rule
+        self.order_path_surgery = rule != 'off'
 
     def set_joint_structure_loader(self, loader) -> None:
         """Install (or clear with None) the structure-split side loader of the
@@ -4850,10 +4964,13 @@ class AttentionSelectorForecaster(pl.LightningModule):
     def _structural_dynamics_before(self):
         """Observe only the structural backward, before recon grads are restored."""
         from causaliT.training.forecaster_utils.structural_dynamics import StructuralDynamics
+        # bool (level default, metric_levels.FLAG_DEFAULTS) or an options dict.
+        # An explicit {} options dict means enabled, as before; False/None off.
         opts = self.config.get("training", {}).get("structural_dynamics", {})
-        if opts is False or (isinstance(opts, dict) and not opts.get("enabled", True)):
+        if opts is False or opts is None or (
+                hasattr(opts, "get") and not opts.get("enabled", True)):
             return None, []
-        opts = opts if isinstance(opts, dict) else {}
+        opts = dict(opts) if hasattr(opts, "items") else {}
         ids = {id(p) for p in self._structural_params if p.requires_grad}
         params = [(name, p) for name, p in self.named_parameters() if id(p) in ids]
         if not any(p.grad is not None for _, p in params):
@@ -4886,10 +5003,14 @@ class AttentionSelectorForecaster(pl.LightningModule):
         # Order-factorized selector: the structure is global, so its noise is
         # drawn ONCE per gradient step and reused by every forward of the
         # step (including the cross-fitting pass).  No-op for other types.
-        # aggregate_minibatches: the noise is drawn once per EPOCH instead.
+        # aggregate_minibatches: the epoch hard order is pinned in
+        # _epoch_P_hard (set by _begin_hsic_aggregation_epoch) and is NOT
+        # affected by resample().  We still resample per step so that the
+        # reconstruction forward sees fresh gumbel noise (used by
+        # random_reconstruction_mask) instead of a single frozen mask per
+        # epoch.
         resample = getattr(self.model, "resample", None)
-        agg = getattr(self, "_hsic_agg", None)
-        if callable(resample) and not (agg is not None and agg.active):
+        if callable(resample):
             resample()
         self._update_bkd_guide(batch_idx)
 
@@ -5079,14 +5200,11 @@ class AttentionSelectorForecaster(pl.LightningModule):
         self.model.resample()
         P = oa.sample_epoch_order()
         oa.set_epoch_order(P)
-        from causaliT.training.forecaster_utils.order_path_training import forward_policy
-        sampling = self.config.get("adaptive_training", {}).get(
-            "structure", {}).get("order_sampling", "soft")
+        from causaliT.training.forecaster_utils.order_path_training import structural_forward
         targets, residuals = [], []
         was_training = self.model.training
         self.model.train()
-        with torch.no_grad(), forward_policy(
-                self.model, structural=True, order_sampling=sampling):
+        with torch.no_grad(), structural_forward(self.model):
             for batch in self._cross_fit_fold_loader():
                 S, X = batch[0].to(self.device), batch[1].to(self.device)
                 t, r = self._order_residuals(S, X)
@@ -5357,7 +5475,18 @@ class AttentionSelectorForecaster(pl.LightningModule):
             raise ValueError('training.separate_structure_forward: false was removed for '
                              'OrderFactorizedSelfAttention (separate forwards are always on).')
         self.separate_structure_forward = _order_sel and aa.on
-        self.order_path_surgery = bool(tr.get('order_path_surgery', False))
+        # Single read of the structural forward sampling; every structural
+        # forward goes through order_path_training.structural_forward.
+        if _order_sel:
+            self.model.structure_order_sampling = str(
+                self.config.get('adaptive_training', {}).get(
+                    'structure', {}).get('order_sampling', 'soft'))
+        # training.order_path_surgery: bool (legacy, true = protect_weight)
+        # or a rule name (off | protect_weight | and).  order_path_surgery is
+        # the on/off switch read by the backward; order_path_rule the rule.
+        self.order_path_rule = self._parse_path_surgery(
+            tr.get('order_path_surgery', False), 'training.order_path_surgery')
+        self.order_path_surgery = self.order_path_rule != 'off'
         # order_loss.anticausal couples the anti-causal machinery: dual
         # regressors (built by the model from the same flag), anti-causal
         # surgery and order path surgery.  None of them is configurable alone.
@@ -5367,7 +5496,11 @@ class AttentionSelectorForecaster(pl.LightningModule):
                 raise ValueError('training.order_loss.anticausal requires '
                                  'order_path_surgery (enabled automatically; remove '
                                  'order_path_surgery: false).')
+            if self.order_path_rule == 'and':
+                raise ValueError('order_path_surgery: and is not supported with '
+                                 'training.order_loss.anticausal.')
             self.order_path_surgery = True
+            self.order_path_rule = 'protect_weight'
             if not getattr(self.model, 'dual_order_regressors', False):
                 raise ValueError('training.order_loss.anticausal requires the dual '
                                  'anti-causal regressors (model built without them).')
@@ -5381,15 +5514,14 @@ class AttentionSelectorForecaster(pl.LightningModule):
                 # The unrolled path split covers the causal term only.
                 raise ValueError('hsic_unrolled with separate forwards requires '
                                  'order_loss.anticausal: false.')
-        if self.order_path_surgery:
-            if (not self.separate_structure_forward
-                    or aa.detach_order_mask or aa.detach_c):
-                raise ValueError('Path surgery requires separate forwards and both C paths active.')
+        self.aggregate_minibatches = bool(tr.get('aggregate_minibatches', False))
+        # Weight path / surgery checks (shared with set_order_path_mode,
+        # including aggregation + test=joint -> weight path off).
+        self._validate_order_path_mode(not aa.detach_order_mask, self.order_path_rule)
         # aggregate_minibatches: full-fold RFF-HSIC with a per-epoch hard
         # order / bandwidths and a minibatch surrogate gradient
         # (forecaster_utils.minibatch_aggregation, utils.hsic_rff).  Causal
         # term only.
-        self.aggregate_minibatches = bool(tr.get('aggregate_minibatches', False))
         self._hsic_agg = None
         if self.aggregate_minibatches:
             if not aa.on:
@@ -5403,10 +5535,7 @@ class AttentionSelectorForecaster(pl.LightningModule):
                     'nd=hard, support=order, hsic_mode=biased, hsic_cross_fit=true '
                     'and hsic_bkd_exclude_dropped=false.')
             # Surgery + aggregation: pairwise only (EpochHSICAggregator.step_paths);
-            # joint is excluded below (needs a detached mask, surgery forbids it).
-            if aa.test == 'joint' and not aa.detach_order_mask:
-                raise ValueError('aggregate_minibatches with test=joint requires '
-                                 'detach_order_mask=true.')
+            # joint needs a detached mask (checked in _validate_order_path_mode).
             from causaliT.training.forecaster_utils.minibatch_aggregation import (
                 EpochHSICAggregator)
             self._hsic_agg = EpochHSICAggregator(
@@ -5509,10 +5638,8 @@ class AttentionSelectorForecaster(pl.LightningModule):
         if getattr(self, "separate_structure_forward", False):
             # _step already left the causal forward's policy context:
             # match its sampling policy, not the ambient recon state.
-            from causaliT.training.forecaster_utils.order_path_training import forward_policy
-            sampling = self.config.get("adaptive_training", {}).get(
-                "structure", {}).get("order_sampling", "soft")
-            with forward_policy(self.model, structural=True, order_sampling=sampling):
+            from causaliT.training.forecaster_utils.order_path_training import structural_forward
+            with structural_forward(self.model):
                 return self._order_residuals(S, X, overrides, "anticausal")[1]
         return self._order_residuals(S, X, overrides, "anticausal")[1]
 
@@ -5568,12 +5695,8 @@ class AttentionSelectorForecaster(pl.LightningModule):
         policy = nullcontext()
         if gate_mode == "structure" and hasattr(self.model, "order_attention") \
                 and self.model.order_attention() is not None:
-            from causaliT.training.forecaster_utils.order_path_training import forward_policy
-            sampling = self.config.get("adaptive_training", {}).get(
-                "structure", {}).get("order_sampling", "soft")
-            if sampling not in ("soft", "hard_st"):
-                sampling = "soft"
-            policy = forward_policy(self.model, structural=True, order_sampling=sampling)
+            from causaliT.training.forecaster_utils.order_path_training import structural_forward
+            policy = structural_forward(self.model)
 
         device = next(self.parameters()).device
         total_sum = 0.0
@@ -5724,12 +5847,10 @@ class AttentionSelectorForecaster(pl.LightningModule):
         # conditioning sets of the first-order structural pass.  The stored
         # step noise is reused (no resample), so all passes share one mask.
         if getattr(self, 'separate_structure_forward', False):
-            from causaliT.training.forecaster_utils.order_path_training import forward_policy
-            sampling = self.config.get('adaptive_training', {}).get(
-                'structure', {}).get('order_sampling', 'soft')
+            from causaliT.training.forecaster_utils.order_path_training import structural_forward
 
             def _policy():
-                return forward_policy(self.model, structural=True, order_sampling=sampling)
+                return structural_forward(self.model)
         else:
             from contextlib import nullcontext as _policy
 
@@ -5839,9 +5960,9 @@ class AttentionSelectorForecaster(pl.LightningModule):
         if not struct:
             return
         if getattr(self, 'order_path_surgery', False):
-            # Unrolled path surgery: scores get g_w + protect_weight(g_w, g_r)
-            # (g_r = unrolled residual-path gradient); tau / G_S get g_w + g_r.
-            from causaliT.training.forecaster_utils.order_path_training import protect_weight
+            # Unrolled path surgery: scores get combine_paths(g_w, g_r,
+            # order_path_rule) (g_r = unrolled residual-path gradient);
+            # tau / G_S get g_w + g_r.
             g_w, g_r = self._darts_second_order_grads(batch[0], batch[1], struct, paths=True)
             scores = self.model.order_attention().order_scores
             g_hsic = []
@@ -5852,14 +5973,7 @@ class AttentionSelectorForecaster(pl.LightningModule):
                 gw = torch.zeros_like(p) if gw is None else gw
                 gr = torch.zeros_like(p) if gr is None else gr
                 if p is scores:
-                    corrected = protect_weight(gw, gr)
-                    self.log('path/cosine', (gw * gr).sum() /
-                             (gw.norm() * gr.norm()).clamp_min(1e-24), on_epoch=True)
-                    self.log('path/conflict', ((gw * gr).sum() < 0).float(), on_epoch=True)
-                    self.log('path/weight_norm', gw.norm(), on_epoch=True)
-                    self.log('path/residual_norm', gr.norm(), on_epoch=True)
-                    self.log('path/correction_norm', (corrected - gr).norm(), on_epoch=True)
-                    g_hsic.append(gw + corrected)
+                    g_hsic.append(self._combine_order_paths(gw, gr))
                 else:
                     g_hsic.append(gw + gr)
         else:

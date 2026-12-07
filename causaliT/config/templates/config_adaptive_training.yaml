@@ -16,6 +16,23 @@
 #   Both SingleCausalForecaster and AttentionSelectorForecaster expose
 #   ``_structural_params`` / ``_reconstruction_params`` only in this mode.
 #
+# RECONSTRUCTION METRICS (order-factorized selector)
+#   Every reconstruction metric (*_loss_x, *_x_mae, *_x_rmse, *_x_r2*,
+#   val_mse_*) is f(Y_hat, Y) with Y_hat from the PREDICTION forward of the
+#   current phase: structure -> the structural edge (structure.order_sampling,
+#   eval: thresholded edge); warmup / joint / reconstruct / final -> that
+#   phase's recon.order_sampling.  The structure phase's reconstruction
+#   sampling inherits ``reconstruct`` (never the global recon block).
+#
+# LOGGING LEVEL (outside this block)
+#   training.log_level: minimal | standard (default) | research
+#   Registry: causaliT/training/forecaster_utils/metric_levels.py.  The level
+#   also sets the defaults of log_dag_metrics, log_hsic_rows,
+#   log_l0_hsic_interference and structural_dynamics; an explicit value of
+#   those keys overrides it.  Monitors (adaptive_training.monitor,
+#   structure.hsic_monitor, early_stopping.monitor, val_hsic_reg) are always
+#   logged.
+#
 # HOW IT WORKS
 #   A single in-memory ``pl.Trainer.fit()`` runs with a ``PhaseController``
 #   callback that switches between two mutually-exclusive phases at validation
@@ -185,6 +202,12 @@ adaptive_training:
     gate_opt: none                 # gated (G_S, Hard-Concrete) | none
     gate_sampling: soft            # soft | hard (ST Bernoulli of learned pi)
     order_sampling: soft           # soft (Sinkhorn) | hard | hard_st | none
+
+    # Order weight path + surgery of this phase (also valid in joint).
+    # Missing keys fall back to training.detach_order_mask /
+    # training.order_path_surgery.  Not supported with order_loss.anticausal.
+    # weight_path: true            # order loss also differentiates through M
+    # path_surgery: and            # off | protect_weight | and (sign AND)
 
     # Loss weights applied when ENTERING the structure phase.  Any key starting
     # with "lambda" is set as an attribute on the module.  For

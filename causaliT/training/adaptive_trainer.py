@@ -109,6 +109,20 @@ second order), overriding ``training.structural_grad``.  ``joint`` must stay
     joint:      {structural_grad: hsic}
     structure:  {structural_grad: hsic_unrolled}   # alternate stage
 
+Order weight path per phase: the ``joint`` and ``structure`` blocks accept
+``weight_path`` (bool: the order loss also differentiates through the order
+mask M, i.e. the test set) and ``path_surgery`` (off | protect_weight | and:
+how the weight- and residual-path gradients of the order scores combine;
+``and`` moves a score entry only where both paths agree in sign).  Missing
+keys fall back to ``training.detach_order_mask`` / ``order_path_surgery``.
+Typical use: turn the weight path on when G_S starts training::
+
+    training:   {detach_order_mask: true}
+    joint:      {train_struct_gate: false}
+    structure:  {train_struct_gate: true, weight_path: true, path_surgery: and}
+
+Not supported with ``training.order_loss.anticausal``.
+
 
 Requirements
 ------------
@@ -1146,10 +1160,23 @@ class PhaseController(Callback):
         if model is None or not callable(getattr(model, "set_stage_policy", None)):
             return
         pol = self._stage_policy
-        # Separate forwards otherwise default to the legacy order-free policy.
+        # Reconstruction sampling of the phase.  structure has no recon
+        # block of its own: its reconstruction forward is not used for
+        # prediction (see prediction_policy below), so it inherits the
+        # reconstruct phase instead of the order-free global recon default.
+        # Only the ORDER sampling is inherited: G_R gate sampling and the
+        # p_random schedule keep their previous (global recon) source.
         sp = pol["phases"].get(phase, pol["recon"])
-        recon_policy = sp["order_sampling"]
+        if phase == "structure":
+            recon_policy = pol["phases"]["reconstruct"]["order_sampling"]
+        else:
+            recon_policy = sp["order_sampling"]
         model.reconstruction_order_sampling = recon_policy
+        # Prediction forward of the phase: every reconstruction metric is
+        # f(Y_hat, Y) with Y_hat from this forward.  structure predicts with
+        # the structural edge it trains; every other phase (joint included)
+        # with its reconstruction forward.
+        model.prediction_policy = "structure" if phase == "structure" else "recon"
         oa = model.order_attention()
         epoch = int(getattr(pl_module, "current_epoch", 0) or 0)
         start = getattr(self, "_p_random_start", None)
@@ -1899,6 +1926,10 @@ class PhaseController(Callback):
         # effective mode of this phase.
         self._apply_structural_grad_cfg(pl_module, phase)
 
+        # Order weight path + its surgery (per-phase weight_path /
+        # path_surgery of the joint / structure blocks).
+        self._apply_order_path_cfg(pl_module, phase)
+
         # Joint side loader (structure split for the HSIC residual); cleared
         # in every other phase so fold B / the in-batch residual is used.
         self._apply_joint_loader(pl_module, phase)
@@ -2105,6 +2136,60 @@ class PhaseController(Callback):
         pl_module.log("structural_grad_unrolled",
                       float(mode == "hsic_unrolled"),
                       on_step=False, on_epoch=True)
+
+    # Per-phase order-path keys of the joint / structure blocks.
+    _ORDER_PATH_KEYS = ("weight_path", "path_surgery")
+
+    def _apply_order_path_cfg(self, pl_module: pl.LightningModule,
+                              phase: str) -> None:
+        """Apply the per-phase order weight path and its surgery.
+
+        ``weight_path`` (bool): the order loss differentiates through the
+        order mask M (the test set); ``path_surgery`` (off | protect_weight |
+        and): how the weight- and residual-path gradients of the order scores
+        are combined.  Missing keys fall back to the training-level values
+        (``detach_order_mask`` / ``order_path_surgery``, snapshotted on the
+        first call), so legacy configs are unchanged.  Pure reconstruction
+        phases leave the mode untouched (the order scores are frozen).  On
+        the first call every configured block is validated, so an invalid
+        combination fails at startup instead of at the phase switch.
+        """
+        setter = getattr(pl_module, "set_order_path_mode", None)
+        if not callable(setter):
+            return
+        if getattr(self, "_order_path_default", None) is None:
+            aa = getattr(pl_module, "anti_adjacency", None)
+            self._order_path_default = (
+                not bool(getattr(aa, "detach_order_mask", False)),
+                str(getattr(pl_module, "order_path_rule", "off")))
+            configured = [ph for ph in self._STRUCT_GRAD_PHASES
+                          if any(k in self._phase_cfg(ph) for k in self._ORDER_PATH_KEYS)]
+            # Validation only: each configured mode goes through the setter
+            # (same checks as a real switch), then the training-level mode is
+            # restored.  A failure raises before any training step.
+            for ph in configured:
+                setter(*self._order_path_mode(ph))
+            if configured:
+                setter(*self._order_path_default)
+        if phase not in self._STRUCT_GRAD_PHASES:
+            return
+        if not any(k in self._phase_cfg(ph) for ph in self._STRUCT_GRAD_PHASES
+                   for k in self._ORDER_PATH_KEYS):
+            return      # no per-phase keys: keep the training-level mode
+        weight_path, surgery = self._order_path_mode(phase)
+        setter(weight_path, surgery)
+        pl_module.log("order_weight_path", float(weight_path),
+                      on_step=False, on_epoch=True)
+        pl_module.log("order_path_surgery_and",
+                      float(getattr(pl_module, "order_path_rule", "off") == "and"),
+                      on_step=False, on_epoch=True)
+
+    def _order_path_mode(self, phase: str) -> tuple:
+        """(weight_path, path_surgery) of ``phase`` with training defaults."""
+        cfg = self._phase_cfg(phase)
+        weight_path, surgery = self._order_path_default
+        return (bool(cfg.get("weight_path", weight_path)),
+                cfg.get("path_surgery", surgery))
 
     def _apply_joint_loader(self, pl_module: pl.LightningModule, phase: str) -> None:
         """Install the structure-split side loader in ``joint``; clear it otherwise.
@@ -2533,8 +2618,17 @@ class PhaseController(Callback):
         })
 
         if not self.cluster:
+            # Structure exits are driven by the drift probe (train-split MSE
+            # under the structural forward), not by the validation monitor:
+            # print the value under its own name next to the monitor.
+            mon = (getattr(trainer, "callback_metrics", None) or {}).get(self.monitor)
+            mon_txt = f"{float(mon):.5f}" if mon is not None else "n/a"
+            if from_phase == "structure" and self._phase_entry_monitor is not None:
+                extra = f" | struct_probe_mse={monitor_val:.5f}"
+            else:
+                extra = ""
             print(f"  [adaptive] transition ({reason}): {from_phase} -> {to_phase} "
-                  f"| {self.monitor}={monitor_val:.5f}")
+                  f"| {self.monitor}={mon_txt}{extra}")
 
 
     def _final_boundary_reached(self, trainer: pl.Trainer) -> bool:

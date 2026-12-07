@@ -128,6 +128,13 @@ def train_single_fold(
 
     logger_info = logging.getLogger("logger_info")
 
+    # Logging level: fill the legacy diagnostic flags (log_dag_metrics, ...)
+    # BEFORE the callbacks below are chosen from them.  Idempotent.
+    from causaliT.training.forecaster_utils.metric_levels import (
+        apply_level_flags, resolve_level)
+    apply_level_flags(config)
+    logger_info.info("training.log_level = %s", resolve_level(config.get("training")))
+
     save_dir_k = join(save_dir, f"k_{fold}")
     logs_dir = join(save_dir_k, "logs")
     os.makedirs(logs_dir, exist_ok=True)

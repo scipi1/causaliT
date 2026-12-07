@@ -1,4 +1,5 @@
-"""Guided reconstruction uses whole orders and phase-local mixture settings."""
+"""Guided reconstruction: random orders or the learned (G_S x order) edge,
+with phase-local mixture settings."""
 from types import SimpleNamespace
 
 import pytest
@@ -61,6 +62,54 @@ def test_guided_mask_gradients_and_step_reuse(p_random):
     torch.testing.assert_close(m.last_applied_A, a)
 
 
+def _guided(struct_gate_opt, combine="hard", train=True):
+    """Guided recon module with G_R off (A = E^T) and mixed G_S logits."""
+    torch.manual_seed(0)
+    m = OrderFactorizedSelfAttention(num_nodes=6, recon_gate_opt="none",
+                                     struct_gate_opt=struct_gate_opt,
+                                     struct_combine=combine)
+    if struct_gate_opt == "gated":
+        with torch.no_grad():
+            m.struct_gate_logits.copy_(3.0 * torch.randn_like(m.struct_gate_logits))
+    m.train(train)
+    m.set_stage_policy("recon", order_sampling="guided")
+    m.recon_p_random = 0.0
+    m.resample(torch.Generator().manual_seed(3))
+    return m
+
+
+@pytest.mark.parametrize("combine", ["hard", "soft"])
+def test_guided_uses_gs_edge_when_gs_on(combine):
+    m = _guided("gated", combine)
+    q = torch.randn(2, 6, 4)
+    out, _, _ = m(q, q, torch.randn(2, 6, 3, requires_grad=True))
+    A, edge = m.last_applied_A[0], m.score_tensor_for_sparsity
+    # Regression set = the step's G_S x order edge (child <- parent) ...
+    torch.testing.assert_close(A, edge)
+    # ... a strict subset of the order's predecessors (G_S actually prunes).
+    assert A.sum() < m._last_M_hard.sum()
+    if combine == "hard":
+        assert torch.all(A <= m._last_M_hard.T)
+    out.square().sum().backward()
+    assert m.order_scores.grad is None and m.struct_gate_logits.grad is None
+
+
+def test_guided_uses_thresholded_edge_in_eval():
+    m = _guided("gated", train=False)
+    q = torch.randn(2, 6, 4)
+    m(q, q, torch.randn(2, 6, 3))
+    expected = m._eval_edge(m.edge_prob(), m.deterministic_order_mask()).T
+    torch.testing.assert_close(m.last_applied_A[0], expected)
+
+
+@pytest.mark.parametrize("combine", ["hard", "soft"])
+def test_guided_full_order_when_gs_off(combine):
+    m = _guided("none", combine)
+    q = torch.randn(2, 6, 4)
+    m(q, q, torch.randn(2, 6, 3))
+    torch.testing.assert_close(m.last_applied_A[0], m._last_M_hard.T)
+
+
 def test_eval_and_wrapper_restore():
     m = OrderFactorizedSelfAttention(num_nodes=5, recon_gate_opt="none").eval()
     m.recon_p_random = 1.0
@@ -89,3 +138,43 @@ def test_joint_controller_routes_reconstruction_independently():
     assert oa.stage == "structure" and oa.order_sampling == "hard_st"
     assert model.reconstruction_order_sampling == "guided"
     assert oa.recon_p_random == 0.25
+    assert model.prediction_policy == "recon"
+
+
+@pytest.mark.parametrize("phase,expected", [
+    ("warmup", "recon"), ("joint", "recon"), ("reconstruct", "recon"),
+    ("structure", "structure"), ("final_reconstruct", "recon")])
+def test_prediction_policy_per_phase(phase, expected):
+    """Metrics forward of every phase; structure no longer falls back to the
+    global (order-free) recon block for its reconstruction sampling."""
+    from causaliT.training.adaptive_trainer import PhaseController
+    oa = OrderFactorizedSelfAttention(num_nodes=5)
+    model = SimpleNamespace(order_attention=lambda: oa, set_stage_policy=oa.set_stage_policy)
+    module = SimpleNamespace(model=model, log=lambda *a, **kw: None)
+    controller = SimpleNamespace(_stage_policy=parse_stage_policy({
+        "recon": {"order_sampling": "none"},
+        "reconstruct": {"order_sampling": {"mode": "guided", "p_random": 0.5}},
+        "structure": {"order_sampling": "hard_st"},
+    }))
+    PhaseController._apply_recon_forward_cfg(controller, module, phase)
+    assert model.prediction_policy == expected
+    if phase == "structure":
+        assert model.reconstruction_order_sampling == "guided"
+
+
+def test_prediction_forward_follows_policy():
+    from causaliT.training.forecaster_utils.order_path_training import prediction_forward
+    oa = OrderFactorizedSelfAttention(num_nodes=5).eval()
+    model = SimpleNamespace(order_attention=lambda: oa, modules=lambda: [oa], training=False,
+                            reconstruction_order_sampling="guided",
+                            structure_order_sampling="hard_st", prediction_policy="recon")
+    with prediction_forward(model):
+        assert oa.stage == "recon" and oa.order_sampling == "guided"
+    model.prediction_policy = "structure"
+    with prediction_forward(model):
+        # Eval hard_st forward uses the noiseless hard edge.
+        assert oa.stage == "structure" and oa.order_sampling == "hard"
+    model.prediction_policy = "bogus"
+    with pytest.raises(ValueError):
+        with prediction_forward(model):
+            pass

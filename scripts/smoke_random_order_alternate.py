@@ -83,7 +83,8 @@ def main():
         assert any(r['order_delta'] > 0 for r in check.rows if r['phase'] == phase)
     assert check.guided_seen, 'Guided pairwise BKD was never used.'
     metrics = pd.read_csv(out / 'k_0/logs/csv/version_0/metrics.csv')
-    for col in ('val_recon_baseline_mae', 'val_recon_conditioned_mae', 'val_recon_gap_mae'):
+    # Reconstruction metrics are f(Y_hat, Y) of the phase's prediction forward.
+    for col in ('val_x_mae', 'val_loss_x', 'train_x_mae'):
         values = torch.tensor(metrics[col].dropna().to_numpy())
         assert len(values) and torch.isfinite(values).all()
     report = dict(passed=True, guided_bkd_seen=check.guided_seen, epochs=check.rows)
