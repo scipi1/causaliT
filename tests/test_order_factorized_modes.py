@@ -114,7 +114,7 @@ def test_no_order_in_recon_is_symmetric():
     A = m.last_applied_A[0]
     assert torch.equal(A, A.transpose(0, 1))
     assert torch.all(torch.diagonal(A) == 0)
-    # Exclusion graph still uses the order (DAG).
+    # Hard graph still uses the order (DAG).
     S = m.score_tensor_for_sparsity
     assert torch.all(S * S.transpose(0, 1) == 0)
 
@@ -250,7 +250,7 @@ def _dual_forecaster(model_kwargs=None, **training):
     cfg["training"].update(dict(
         use_gradient_routing=True, structural_grad="hsic_unrolled",
         unrolled={"inner_lr": 1e-3, "fd_epsilon": 1e-2},
-        hsic_aggregation="plain", hsic_exclude_descendants=False,
+        hsic_aggregation="plain",
         order_loss={"enabled": True}, hsic_adaptive_bandwidth=True,
         hsic_cross_fit=True))
     # Legacy test vocabulary: anti_adjacency_lambda=0 -> order loss off.
@@ -323,8 +323,12 @@ def test_forecaster_routing_and_steps():
 
 
 def test_forecaster_config_guards():
-    with pytest.raises(ValueError, match="hsic_exclude_descendants"):
+    with pytest.raises(ValueError, match="Descendant HSIC options were removed"):
         _dual_forecaster(hsic_exclude_descendants=True)
+    for old, value in (("order_exclusion_tnorm", "min"),
+                       ("order_exclusion_existence", "sample")):
+        with pytest.raises(ValueError, match="removed with descendant exclusion"):
+            _dual_forecaster(model_kwargs={old: value})
     for old in ("dual_selector_routing", "order_selection"):
         with pytest.raises(ValueError, match="gate_opt"):
             _dual_forecaster(**{old: "recon"})

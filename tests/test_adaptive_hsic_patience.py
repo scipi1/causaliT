@@ -136,6 +136,11 @@ def _make_controller(tmp_path, **struct_overrides):
     return controller, events
 
 
+def test_descendant_phase_keys_are_rejected(tmp_path):
+    with pytest.raises(ValueError, match="Descendant HSIC options were removed"):
+        _make_controller(tmp_path, hsic_exclude_descendants=True)
+
+
 def _run(controller, events, n_epochs, hsic_values, x_mae=1.0, start_epoch=0):
     """Feed (val_x_mae constant, val_hsic from ``hsic_values``) over epochs.
 

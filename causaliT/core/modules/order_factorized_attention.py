@@ -74,7 +74,6 @@ detached where each computation consumes them (see
 
 * ``structural_forward``: the applied structural edge E (hence residuals);
 * ``order_loss.weight``: ``_last_M`` / ``_last_pi`` read by the order loss;
-* ``exclusion``: :meth:`soft_descendant_scores` (soft closure of pi_S * M);
 * ``l0``: the L0 penalty.
 
 ``score_tensor_for_sparsity`` is always the step's hard (detached) edge.
@@ -89,7 +88,6 @@ import torch.nn as nn
 from scipy.optimize import linear_sum_assignment
 
 from causaliT.core.modules.extra_layers import BKDMixin
-from causaliT.utils.descendant_mask import soft_transitive_closure
 from causaliT.utils.query_norm import (
     DEFAULT_GATE_GAMMA,
     DEFAULT_GATE_TAU,
@@ -116,7 +114,6 @@ _ORDER_SAMPLING = {
 }
 _ORIENTATIONS = ("causal", "anticausal")
 _R_INITS = ("flat", "random")
-_TNORMS = ("min", "prod")
 
 
 def log_sinkhorn(log_alpha: torch.Tensor, n_iters: int) -> torch.Tensor:
@@ -167,9 +164,8 @@ class OrderFactorizedSelfAttention(BKDMixin, nn.Module):
         order_tau_min, order_tau_max: Bounds of the learnable tau.
         order_sinkhorn_iters: Sinkhorn sweeps.
         order_r_init: ``"flat"`` (zeros) or ``"random"`` (N(0, 0.01^2)).
-        order_existence_threshold: ``pi`` threshold, in (0, 1), for the hard
-            existence evidence of the exclusion graph and eval hard graphs.
-        order_exclusion_tnorm: T-norm of the soft closure (``"min"``/``"prod"``).
+        order_existence_threshold: ``pi`` threshold, in (0, 1), for hard
+            graph extraction and evaluation.
         recon_gate_opt: ``G_R`` (``adaptive_training.recon.gate_opt``):
             ``"gated"`` (Hard-Concrete mixing gate) or ``"none"``
             (all-ones; queries frozen).
@@ -204,7 +200,6 @@ class OrderFactorizedSelfAttention(BKDMixin, nn.Module):
         order_sinkhorn_iters: int = 20,
         order_r_init: str = "flat",
         order_existence_threshold: float = 0.5,
-        order_exclusion_tnorm: str = "min",
         recon_gate_opt: str = "gated",
         struct_gate_opt: str = "none",
         struct_att_selector_init_logit: float = 2.0,
@@ -252,10 +247,6 @@ class OrderFactorizedSelfAttention(BKDMixin, nn.Module):
         if not (0.0 < float(order_existence_threshold) < 1.0):
             raise ValueError(
                 f"order_existence_threshold must be in (0, 1), got {order_existence_threshold!r}."
-            )
-        if order_exclusion_tnorm not in _TNORMS:
-            raise ValueError(
-                f"order_exclusion_tnorm must be one of {_TNORMS}, got {order_exclusion_tnorm!r}."
             )
         if recon_gate_opt not in _RECON_GATE_OPTS:
             raise ValueError(
@@ -309,11 +300,8 @@ class OrderFactorizedSelfAttention(BKDMixin, nn.Module):
             self._perm_tau = float(order_tau)
         self.sinkhorn_iters = int(order_sinkhorn_iters)
         self.existence_threshold = float(order_existence_threshold)
-        self.exclusion_tnorm = str(order_exclusion_tnorm)
         # Gradient-flow cuts: (group, computation) pairs (set_detach_plan).
-        # Default = the training-level default (exclusion detached).
-        self.detach_plan = frozenset({("order_scores", "exclusion"),
-                                      ("struct_gate", "exclusion")})
+        self.detach_plan = frozenset()
         self.recon_gate_opt = str(recon_gate_opt)
         self.struct_gate_opt = str(struct_gate_opt)
         self.recon_selector_on = recon_on
@@ -382,12 +370,9 @@ class OrderFactorizedSelfAttention(BKDMixin, nn.Module):
         self.last_applied_A: Optional[torch.Tensor] = None
         self.last_sinkhorn_err: float = 0.0
         self.last_score_gap: float = 0.0
-        # Order-loss view (cut per ``order_loss.weight``) and the uncut
-        # tensors (re-cut per computation, e.g. the exclusion).
+        # Order-loss view, cut per ``order_loss.weight``.
         self._last_pi: Optional[torch.Tensor] = None
         self._last_M: Optional[torch.Tensor] = None
-        self._last_pi_raw: Optional[torch.Tensor] = None
-        self._last_M_raw: Optional[torch.Tensor] = None
         self._last_M_hard: Optional[torch.Tensor] = None
         # M_actual of the last forward (source -> target, detached): soft
         # (relaxed order x G_S existence) and the step's hard sample.
@@ -927,8 +912,7 @@ class OrderFactorizedSelfAttention(BKDMixin, nn.Module):
 
         self.score_tensor_for_sparsity = excl.detach()      # hard graph
         # Order-loss view: the weight path reads _last_M (cut per
-        # ``order_loss.weight``); the exclusion re-cuts in soft_descendant_scores.
-        self._last_M_raw, self._last_pi_raw = M, pi_S
+        # ``order_loss.weight``).
         self._last_M, self._last_pi = self._cut(M, pi_S, "order_loss.weight")
         self._last_M_hard = M_hard.detach()
         with torch.no_grad():
@@ -964,27 +948,8 @@ class OrderFactorizedSelfAttention(BKDMixin, nn.Module):
 
 
     # ------------------------------------------------------------------
-    # Attached exclusion and graph sampling
+    # Graph sampling
     # ------------------------------------------------------------------
-    def soft_descendant_scores(self) -> torch.Tensor:
-        """Differentiable soft descendant scores of the last forward.
-
-        Soft closure of the relaxed ``pi * M`` (child <- parent input);
-        ``desc[i, j]`` scores node j as a descendant of node i, matching the
-        HSIC pair layout.  NOT detached.
-        """
-        if self._last_pi is None or self._last_M is None:
-            raise RuntimeError("soft_descendant_scores() called before forward().")
-        M, pi = self._cut(self._last_M_raw, self._last_pi_raw, "exclusion")
-        post = (pi * M).transpose(0, 1)
-        return soft_transitive_closure(post, tnorm=self.exclusion_tnorm, hops=None)
-
-    @property
-    def exclusion_attached(self) -> bool:
-        """True when the exclusion carries a gradient to some group."""
-        return not {("order_scores", "exclusion"),
-                    ("struct_gate", "exclusion")} <= self.detach_plan
-
     @torch.no_grad()
     def sample_graphs(
         self,

@@ -162,10 +162,6 @@ from causaliT.training.structural_losses import (
     resolve_hsic_objective,
 )
 from causaliT.utils.causal_order import estimate_hsic_causal_order
-from causaliT.utils.descendant_mask import (
-    build_hsic_pair_mask,
-    build_hsic_pair_mask_budgeted,
-)
 from causaliT.utils.query_norm import (
     FaninPriorSchedule,
     collect_query_norm_penalty,
@@ -232,6 +228,11 @@ class AttentionSelectorForecaster(pl.LightningModule):
                 raise ValueError(
                     f"model.kwargs.{_old} is not a key: use adaptive_training."
                     "recon.gate_opt / structure.gate_opt / structure.order_sampling.")
+        for _old in ("order_exclusion_tnorm", "order_exclusion_existence"):
+            if _old in mkw:
+                raise ValueError(
+                    f"model.kwargs.{_old} was removed with descendant exclusion; "
+                    "drop this key.")
         mkw.update(resolve_gate_opts(config))
         # Dual (anti-causal) regressors follow training.order_loss.anticausal;
         # they are not configurable on their own.
@@ -472,38 +473,22 @@ class AttentionSelectorForecaster(pl.LightningModule):
                     "the optimizer regrows ||k_j|| and cancels the prior."
                 )
         # ---- HSIC aggregation selector ---------------------------------
-        #   plain            -- unweighted mean over pairs (hsic_cross_per_pair)
-        #   attw             -- every pair weighted by the attention posterior
-        #   attw_descendants -- HYBRID: non-descendant pairs UNWEIGHTED, only
-        #                       descendant pairs attention-weighted.  Removes the
-        #                       degenerate ``att -> 0`` solution by construction
-        #                       (a true parent's HSIC is paid whatever its
-        #                       weight), while leaving the escape open exactly
-        #                       where collapse is the correct answer.
-        #   attw_softmax     -- SOFTMAX COMPETITION: pair weights are the
-        #                       row-wise softmax of the gate scores (self-edge
-        #                       excluded pre-softmax).  Removes the ``att -> 0``
-        #                       trivial solution by construction (each row sums
-        #                       to 1) and REPLACES the descendant mask entirely:
-        #                       sparsity/descendant rejection emerges from the
-        #                       within-row weight competition.
-        #   direction        -- DIRECTION-WEIGHTED: pair (i, j) is weighted by
-        #                       the deterministic antisymmetric direction gate
-        #                       d[i, j] of GatedSelfAttention (NOT z_edge * d).
-        #                       Since d[i,j] + d[j,i] == 1 (dir_bias == 0), every
-        #                       pair always pays one of its two HSIC terms in
-        #                       full: the optimiser can only choose orientation,
-        #                       never delete the pair's pressure.  Removes the
-        #                       trivial all-zero-weight solution (and the need
-        #                       for renormalisation / extra reconstruction
-        #                       terms) by construction.  Self-attention only:
-        #                       requires homogeneous_nodes=True.
+        #   plain         -- unweighted mean over pairs (hsic_cross_per_pair)
+        #   attw          -- every pair weighted by the attention posterior
+        #   attw_softmax  -- row-wise softmax competition over gate scores
+        #   direction     -- deterministic direction-gate pair weights
         #
         # ``use_attention_weighted_hsic`` is the LEGACY alias, still honoured so
         # every existing config keeps working: True -> attw, False -> plain.
         _agg = config["training"].get("hsic_aggregation", None)
         _legacy = config["training"].get("use_attention_weighted_hsic", None)
-        _valid_agg = ("plain", "attw", "attw_descendants", "attw_softmax",
+        if _agg == "attw_descendants":
+            raise ValueError(
+                "hsic_aggregation='attw_descendants' was removed with "
+                "descendant exclusion; use plain, attw, attw_softmax, direction, "
+                "or training.order_loss."
+            )
+        _valid_agg = ("plain", "attw", "attw_softmax",
                       "direction", "dual_logratio")  # dual_logratio: removed, rejected below
         if _agg is None:
             self.hsic_aggregation = "attw" if bool(_legacy) else "plain"
@@ -517,9 +502,7 @@ class AttentionSelectorForecaster(pl.LightningModule):
             if _legacy is not None:
                 _implied = "attw" if bool(_legacy) else "plain"
                 _compat = self.hsic_aggregation == "direction" or (
-                    bool(_legacy) and self.hsic_aggregation in (
-                        "attw_descendants", "attw_softmax"
-                    )
+                    bool(_legacy) and self.hsic_aggregation == "attw_softmax"
                 )
                 if _implied != self.hsic_aggregation and not _compat:
                     raise ValueError(
@@ -530,10 +513,7 @@ class AttentionSelectorForecaster(pl.LightningModule):
                     )
         # All weighted variants share the attention-weighted code path.
         self.use_attention_weighted_hsic = self.hsic_aggregation in (
-            "attw", "attw_descendants", "attw_softmax", "direction"
-        )
-        self.hsic_weight_descendants_only = (
-            self.hsic_aggregation == "attw_descendants"
+            "attw", "attw_softmax", "direction"
         )
         self.hsic_softmax = self.hsic_aggregation == "attw_softmax"
         self.hsic_direction = self.hsic_aggregation == "direction"
@@ -549,7 +529,7 @@ class AttentionSelectorForecaster(pl.LightningModule):
         #   anti_adjacency_lambda: a > 0 replaces the plain HSIC by the causal /
         #     anti-causal log-ratio on the order
         #       L = mean_e w_e [log(eps + C_e/nu) - a log(eps + A_e/nu)]
-        #     a == 0 keeps the plain (optionally descendant-masked) HSIC.
+        #     a == 0 keeps the plain pairwise HSIC.
         self._resolve_order_config(config)
         self._last_anti_adjacency_stats: Optional[Dict[str, Any]] = None
         _sat = config["model"]["kwargs"].get("self_attention_type")
@@ -562,11 +542,6 @@ class AttentionSelectorForecaster(pl.LightningModule):
                     f"and homogeneous_nodes=True (got {_sat!r}, "
                     f"homogeneous_nodes={self.homogeneous_nodes}).")
         if self.anti_adjacency.on:
-            if bool(config["training"].get("hsic_exclude_descendants", False)):
-                raise ValueError(
-                    "anti_adjacency_lambda > 0 (log-ratio) tests each residual only "
-                    "against its own oriented inputs: set "
-                    "training.hsic_exclude_descendants: false.")
             if self.anti_adjacency.eps <= 0.0:
                 raise ValueError(
                     f"anti_adjacency_eps must be > 0, got {self.anti_adjacency.eps}.")
@@ -608,7 +583,6 @@ class AttentionSelectorForecaster(pl.LightningModule):
         # HSIC matrix (adapts sharpness to the HSIC noise level); or a fixed
         # positive float.
         self.hsic_tilt_tau = config["training"].get("hsic_tilt_tau", "auto")
-        self._last_desc_weight_frac = 0.0
 
         # ---- Structural objective selector ------------------------------
         #   pairwise       -- (default) per-pair HSIC(source_j, res_i) over the
@@ -617,8 +591,8 @@ class AttentionSelectorForecaster(pl.LightningModule):
         #   dhsic_residual -- NOTIME objective (Berrevoets et al., AISTATS
         #                     2025): the d-variable dHSIC measuring MUTUAL
         #                     independence of ALL residual columns.  There is
-        #                     no per-edge signal, so pair masks, attention
-        #                     weighting, descendant exclusion and the row
+        #                     no per-edge signal, so pair weights, attention
+        #                     weighting and the row
         #                     diagnostics do not apply; everything downstream
         #                     (lambda_hsic / ALM constraint, permutation-null
         #                     calibration, logging, gradient routing) is
@@ -737,150 +711,16 @@ class AttentionSelectorForecaster(pl.LightningModule):
         if _loo:
             raise ValueError(f"LOO gamma gate was removed; drop training keys {_loo}.")
 
-        # ----------------------------------------------------------------
-        # Descendant-excluding HSIC (see causaliT.utils.descendant_mask)
-        #
-        # Under an ANM the residual r_i = e_i is independent of every
-        # NON-descendant of i, but NECESSARILY dependent on its descendants and
-        # on X_i itself.  Averaging those pairs into the HSIC term means the
-        # TRUE DAG is not a minimiser of the structural loss: the only way to
-        # shrink a descendant term is to stop having r_i = e_i, i.e. to regress
-        # X_i on its own descendants Ã¢â‚¬â€ the documented "attends to descendants"
-        # failure mode.  Excluding them restores consistency.
-        #
-        # The exclusion set is read off the LEARNED adjacency (the directed
-        # posterior of the self-attention block), so it is only meaningful for
-        # attention types that expose a direction-aware posterior.  Defaults
-        # leave the loss byte-identical to the pre-feature behaviour.
-        # ----------------------------------------------------------------
-        self.hsic_exclude_descendants = bool(
-            config["training"].get("hsic_exclude_descendants", False)
+        # Descendant closures and exclusion masks were removed.  The order loss
+        # uses its order mask directly; plain HSIC retains BKD pair weights only.
+        _removed_desc = sorted(
+            k for k in config["training"]
+            if k == "hsic_exclude_descendants" or k.startswith("hsic_descendant_")
         )
-        self.hsic_descendant_threshold = float(
-            config["training"].get("hsic_descendant_threshold", 0.5)
-        )
-        _hops = config["training"].get("hsic_descendant_hops", None)
-        self.hsic_descendant_hops = None if _hops is None else int(_hops)
-        self.hsic_descendant_exclude_self = bool(
-            config["training"].get("hsic_descendant_exclude_self", True)
-        )
-        self.hsic_descendant_weight = float(
-            config["training"].get("hsic_descendant_weight", 0.0)
-        )
-        self.hsic_descendant_warmup_epochs = int(
-            config["training"].get("hsic_descendant_warmup_epochs", 0)
-        )
-        self.hsic_descendant_min_kept_frac = float(
-            config["training"].get("hsic_descendant_min_kept_frac", 0.25)
-        )
-        # Graded fallback (threshold mode only): when the full transitive
-        # closure is unresolvable -- the hardened graph is cyclic, so
-        # "descendant" is transitively meaningless, or the closure starves
-        # the objective -- rebuild the mask with hops=1 (direct children
-        # only).  First-order exclusion cannot explode (<= out-degree per
-        # row) and still removes the strongest irreducible terms, which
-        # attenuate per hop.  Only when even the first-order mask starves
-        # do we fall back to unmasked HSIC.
-        self.hsic_descendant_degrade_first_order = bool(
-            config["training"].get("hsic_descendant_degrade_first_order", True)
-        )
-        # Edge dropout on the HARDENED adjacency before the transitive closure
-        # (threshold mode): each hardened edge is dropped with probability
-        # ``hsic_descendant_edge_dropout`` at every mask build, so a wrong hub
-        # edge cannot permanently self-confirm its own descendant set.  Train
-        # only by default (val_hsic stays the deterministic reference curve,
-        # same precedent as BKD); ``hsic_descendant_dropout_eval`` opts in.
-        self.hsic_descendant_edge_dropout = float(
-            config["training"].get("hsic_descendant_edge_dropout", 0.0)
-        )
-        if not (0.0 <= self.hsic_descendant_edge_dropout < 1.0):
+        if _removed_desc:
             raise ValueError(
-                "hsic_descendant_edge_dropout must be in [0, 1), got "
-                f"{self.hsic_descendant_edge_dropout}"
+                f"Descendant HSIC options were removed; drop training keys {_removed_desc}."
             )
-        self.hsic_descendant_dropout_eval = bool(
-            config["training"].get("hsic_descendant_dropout_eval", False)
-        )
-        self.hsic_descendant_ema = float(
-            config["training"].get("hsic_descendant_ema", 0.0)
-        )
-        if not (0.0 <= self.hsic_descendant_ema < 1.0):
-            raise ValueError(
-                f"hsic_descendant_ema must be in [0, 1), got {self.hsic_descendant_ema}"
-            )
-        # Budgeted variant (see descendant_mask.build_hsic_pair_mask_budgeted):
-        # instead of hardening the posterior at ``hsic_descendant_threshold``
-        # and hoping for a DAG, rank the pairs by a SOFT descendant score (the
-        # detached posterior's fuzzy transitive closure) and exclude the top
-        # ``hsic_descendant_budget_frac`` Ã¢â‚¬â€ per child row when
-        # ``hsic_descendant_per_row`` Ã¢â‚¬â€ so the cap itself is the collapse guard
-        # and the mask triggers every step.
-        self.hsic_descendant_mode = str(
-            config["training"].get("hsic_descendant_mode", "threshold")
-        )
-        if self.hsic_descendant_mode not in ("threshold", "budget"):
-            raise ValueError(
-                f"hsic_descendant_mode must be 'threshold' or 'budget', got "
-                f"{self.hsic_descendant_mode!r}."
-            )
-        self.hsic_descendant_budget_frac = float(
-            config["training"].get("hsic_descendant_budget_frac", 0.25)
-        )
-        self.hsic_descendant_per_row = bool(
-            config["training"].get("hsic_descendant_per_row", True)
-        )
-        self.hsic_descendant_tnorm = str(
-            config["training"].get("hsic_descendant_tnorm", "min")
-        )
-        # Confident-descendant override (budget mode only): pairs whose
-        # soft descendant score clears this threshold are excluded EVEN BEYOND
-        # the per-row budget cap, so a confidently identified source row (all
-        # nodes downstream) may empty completely.  None = pure budget cap.
-        _cs = config["training"].get("hsic_descendant_confident_score", None)
-        self.hsic_descendant_confident_score = (
-            None if _cs is None else float(_cs)
-        )
-        # Self-attention block type: only a direction-aware posterior can tell
-        # descendants from ancestors.  In homogeneous mode the single square
-        # block IS the self-attention type; in split mode it drives the XÃ¢â€ â€™X
-        # columns.  Anything else disables the feature (with one warning).
-        self._self_attention_type = str(
-            config["model"]["kwargs"].get("self_attention_type", "") or ""
-        )
-        self._descendant_mask_supported = (
-            self._self_attention_type in self._DIRECTED_SELF_ATTENTION_TYPES
-        )
-        if self.hsic_exclude_descendants and not self._descendant_mask_supported:
-            logger.warning(
-                "training.hsic_exclude_descendants=True but self_attention_type=%r "
-                "does not expose a DIRECTED edge posterior (supported: %s). "
-                "Descendant exclusion is DISABLED Ã¢â‚¬â€ without an orientation the "
-                "descendant set is undefined.",
-                self._self_attention_type,
-                ", ".join(self._DIRECTED_SELF_ATTENTION_TYPES),
-            )
-        # Epoch from which ``hsic_descendant_warmup_epochs`` is counted.
-        #
-        #   * ``0`` (default)  -> warmup counted from the START OF THE RUN.  This
-        #     is the right semantics for the plain/staged trainers, where the
-        #     structural loss is active from epoch 0, and it reproduces the
-        #     original global-epoch behaviour exactly.
-        #   * ``k``            -> warmup counted from global epoch ``k``.  The
-        #     adaptive trainer sets this to the first epoch of the FIRST
-        #     structure phase: under adaptive training everything runs in a
-        #     single ``fit()``, so ``current_epoch`` is global and a raw
-        #     threshold would be silently expired by the (long) reconstruct
-        #     warmup phase before a single structural step had run.
-        #   * ``None``         -> warmup already served, never delay again (set
-        #     by the adaptive trainer on the second and later structure phases,
-        #     so the warmup is a one-off and not re-paid every cycle).
-        self._descendant_warmup_anchor: Optional[int] = 0
-        # Running diagnostics (surfaced as logged metrics each step).
-        self._descendant_ema_score: Optional[torch.Tensor] = None
-        self._last_hsic_desc_kept_frac = 1.0
-        self._last_hsic_desc_cyclic = False
-        self._last_hsic_desc_first_order = False
-        self._last_hsic_desc_edge_dropout = 0.0
         self._last_hsic_bkd_kept_frac = 1.0
 
 
@@ -946,9 +786,6 @@ class AttentionSelectorForecaster(pl.LightningModule):
         # Stash for the two reg tensors so training_step can probe them while
         # the autograd graph is still alive.
         self._last_hsic_reg: Optional[torch.Tensor] = None
-        # Structural pair weights (descendant mask, no BKD) stashed by _step
-        # for the bilevel probe and the unrolled shadow (None when unused).
-        self._last_probe_pair_mask: Optional[torch.Tensor] = None
         self._last_l0_reg: Optional[torch.Tensor] = None
 
         # ----------------------------------------------------------------
@@ -2291,9 +2128,9 @@ class AttentionSelectorForecaster(pl.LightningModule):
             target_h = torch.nan_to_num(x_val_h)
             residuals = target_h.squeeze() - pred_h.squeeze()
             if self.homogeneous_nodes:
-                combined_source = target_h.squeeze()
+                source_values = target_h.squeeze()
             else:
-                combined_source = torch.cat(
+                source_values = torch.cat(
                     [S_h[:, :, self.val_idx], target_h.squeeze()], dim=1
                 )
         else:
@@ -2304,13 +2141,13 @@ class AttentionSelectorForecaster(pl.LightningModule):
             # [S_values | X_values] (all N nodes), so it is the candidate set
             # itself; in split mode the S values must be prepended.
             if self.homogeneous_nodes:
-                combined_source = x_target.squeeze()                    # (B, N)
+                source_values = x_target.squeeze()                    # (B, N)
             else:
                 s_values = S[:, :, self.val_idx]          # (B, L_S)
                 x_values = x_target.squeeze()             # (B, L_X)
                 # Concatenate all potential parent values:
                 # [S_1,...,S_{L_S}, X_1,...,X_{L_X}]
-                combined_source = torch.cat([s_values, x_values], dim=1)  # (B, L_S+L_X)
+                source_values = torch.cat([s_values, x_values], dim=1)  # (B, L_S+L_X)
 
         # --- Running bandwidth (EMA over batches, train only) ----------------
         if stage == "train" and self.hsic_running_bw.active:
@@ -2318,78 +2155,33 @@ class AttentionSelectorForecaster(pl.LightningModule):
                 bw_residuals = x_target.squeeze() - pred_x.squeeze()
             else:
                 bw_residuals = residuals
-            self.update_running_hsic_bandwidth(combined_source, bw_residuals)
+            self.update_running_hsic_bandwidth(source_values, bw_residuals)
 
         # --- Per-phase bandwidth freeze (lazy latch on the first train batch) --
         if stage == "train" and self.hsic_freeze_bandwidth:
             if self._hsic_bw_frozen_sigmas is None:
-                self.freeze_hsic_bandwidth(combined_source, residuals)
+                self.freeze_hsic_bandwidth(source_values, residuals)
 
-        # --- Descendant exclusion -------------------------------------------
-        # Under an ANM the residual r_i = e_i is independent of every
-        # NON-descendant of i, but NECESSARILY dependent on its descendants
-        # (and on X_i itself).  Penalising those pairs biases the objective
-        # away from the true DAG and rewards attending to descendants, so we
-        # drop them from the average.  The mask is derived from the learned
-        # adjacency and is always DETACHED (a differentiable mask would let the
-        # model create an edge purely to delete its own penalty term).
-        (hsic_pair_mask, hsic_desc_kept_frac, hsic_desc_cyclic,
-         hsic_desc_first_order) = self._build_hsic_descendant_mask(
-            score_tensor
-        )
-        # Bilevel machinery: the probe/virtual-pass pair weights are the
-        # STRUCTURAL mask only (descendant mask) Ã¢â‚¬â€ BKD excluded, since probes
-        # run with key dropout off.  Captured before the BKD multiply below.
-        _probe_mask_base = hsic_pair_mask
-
-        # --- BKD dropped-key exclusion ------------------------------------
-        # Keys dropped by batch-consistent key dropout were NOT in the
-        # estimation set, so for a dropped true parent j the pair
-        # HSIC(res_i, source_j) > 0 is irreducible within the batch (its
-        # aggregation weight AND gradient are zeroed by the keep mask).
-        # Excluding dropped pairs removes a p-dependent offset, batch
-        # variance and a shortcut-biased gradient from the structural loss.
-        # Validation runs without BKD, so ``val_hsic`` stays the
-        # all-sources reference curve.
+        # --- BKD dropped-key pair weights ----------------------------------
+        # Dropped sources were absent from the estimation set, so their HSIC
+        # terms are irreducible within the batch and are removed here.
         bkd_keep_mask = self._build_bkd_keep_mask(
             n_targets=residuals.shape[-1],
-            n_sources=combined_source.shape[-1],
-            device=combined_source.device,
+            n_sources=source_values.shape[-1],
+            device=source_values.device,
         )
-        if bkd_keep_mask is not None:
-            hsic_pair_mask = (
-                bkd_keep_mask
-                if hsic_pair_mask is None
-                else hsic_pair_mask * bkd_keep_mask
-            )
+        hsic_pair_weights = bkd_keep_mask
         self._last_hsic_bkd_kept_frac = (
             float(bkd_keep_mask[0].mean().item())
             if bkd_keep_mask is not None
             else 1.0
         )
-
-        # Stash the probe/virtual-pass pair weights (descendant mask, no BKD)
-        # for the bilevel gate, unrolled shadow and unrolled structural loss.
-        # Train stage only;
-        # None when the attention-weighted HSIC variant is in use (the probe
-        # then measures the plain per-pair rows, which the gate docs note).
-        if stage == "train" and (
-                self._gate_enabled or self._commit_source == "hsic_unrolled"
-                or self.structural_grad == "hsic_unrolled"):
-            if self.use_attention_weighted_hsic:
-                self._last_probe_pair_mask = None
-            else:
-                self._last_probe_pair_mask = (
-                    None if _probe_mask_base is None
-                    else _probe_mask_base.detach()
-                )
-
-        pair_mask_empty = hsic_pair_mask is not None and not bool(
-            (hsic_pair_mask != 0).any()
+        no_kept_pairs = hsic_pair_weights is not None and not bool(
+            (hsic_pair_weights != 0).any()
         )
         if self.hsic_objective == "dhsic_residual":
             # NOTIME objective: dHSIC over the residual columns only.  No
-            # pair structure exists, so the descendant/BKD masks and the
+            # pair structure exists, so BKD pair weights and the
             # attention-weighted aggregations above do not apply; the pair
             # diagnostics are explicitly empty in this mode.
             hsic_value = self._dhsic_residual_hsic(residuals)
@@ -2407,18 +2199,18 @@ class AttentionSelectorForecaster(pl.LightningModule):
             ctx = torch.no_grad() if stage != "train" else torch.enable_grad()
             with ctx:
                 # BKD: restrict the pair set to nodes kept this step (row 0
-                # of the pair mask is the per-node keep vector).  None when
+                # of the BKD mask is the per-node keep vector).  None when
                 # BKD is off, in val, or hsic_bkd_exclude_dropped is false.
                 hsic_value = self._anti_adjacency_hsic(
-                    S_d, X_d, causal=(combined_source, residuals),
-                    keep=None if bkd_keep_mask is None else bkd_keep_mask)
+                    S_d, X_d, causal=(source_values, residuals),
+                    key_keep=None if bkd_keep_mask is None else bkd_keep_mask)
             self._last_hsic_row_means = (
                 self._last_anti_adjacency_stats["rows"] if self.log_hsic_rows else None)
-        elif pair_mask_empty:
+        elif no_kept_pairs:
             # Every pair excluded this batch (e.g. BKD dropped all keys):
             # no learnable HSIC signal - contribute an exact zero rather
             # than a NaN from the empty weighted mean.
-            hsic_value = torch.zeros((), device=combined_source.device)
+            hsic_value = torch.zeros((), device=source_values.device)
             self._last_hsic_row_means = None
         elif self.hsic_direction:
             # Direction-weighted HSIC: pair (i, j) weighted by the
@@ -2427,8 +2219,7 @@ class AttentionSelectorForecaster(pl.LightningModule):
             # The weight is the RAW direction gate, NOT z_edge * d: since
             # d[i,j] + d[j,i] == 1 (dir_bias == 0), every pair pays one of its
             # two HSIC terms in full -- no trivial all-zero-weight solution.
-            # No descendant mask: the direction weighting
-            # replaces it (it IS a soft, learnable descendant assignment).
+            # The direction gate supplies the pair weights directly.
             inner_self = self._direction_gate_module()
             dir_w = getattr(inner_self, "last_direction_deterministic", None)
             if dir_w is None:
@@ -2454,7 +2245,7 @@ class AttentionSelectorForecaster(pl.LightningModule):
                 # (same convention as the attention-weighted variant).
                 dir_w = dir_w * bkd_keep_mask
             hsic_value, hsic_mat = hsic_direction_weighted(
-                source_values=combined_source,
+                source_values=source_values,
                 residuals=residuals,
                 direction=dir_w,
                 sigma=self.hsic_sigma,
@@ -2471,7 +2262,7 @@ class AttentionSelectorForecaster(pl.LightningModule):
                 # scalar aggregation -- the (detached) direction gate itself,
                 # so the rows sum-decompose the logged HSIC.
                 self._last_hsic_row_means = hsic_row_means(
-                    hsic_mat.detach(), pair_mask=dir_w.detach()
+                    hsic_mat.detach(), pair_weights=dir_w.detach()
                 )
             else:
                 self._last_hsic_row_means = None
@@ -2480,11 +2271,10 @@ class AttentionSelectorForecaster(pl.LightningModule):
             # batch-mean attention weight att[child, source].  The attention
             # matrix is (B, n_targets, n_sources) Ã¢â‚¬â€ (B, N, N) in homogeneous
             # mode, (B, L_X, L_S+L_X) in split mode Ã¢â‚¬â€ matching the HSIC pair
-            # matrix layout exactly.  Descendant masking is NOT applied here:
-            # the attention weight itself is the pair weight.
+            # matrix layout exactly; the attention weight itself is the pair weight.
             att_mean = attention_weights.mean(dim=0)  # (n_targets, n_sources)
             if bkd_keep_mask is not None:
-                # Dropped sources get zero pair weight (pair_mask is unused
+                # Dropped sources get zero pair weight (pair_weights is unused
                 # by the attention-weighted variant).
                 att_mean = att_mean * bkd_keep_mask
                 if self.hsic_softmax:
@@ -2496,9 +2286,9 @@ class AttentionSelectorForecaster(pl.LightningModule):
 
             if self.hsic_softmax:
                 # SOFTMAX COMPETITION: row-wise softmax pair weights, self-edge
-                # excluded inside the aggregation, NO descendant mask.
+                # excluded inside the aggregation.
                 hsic_out = hsic_attention_softmax(
-                    source_values=combined_source,
+                    source_values=source_values,
                     residuals=residuals,
                     attention_weights=att_mean,
                     sigma=self.hsic_sigma,
@@ -2551,37 +2341,23 @@ class AttentionSelectorForecaster(pl.LightningModule):
                     # the rows sum-decompose the logged HSIC.
                     self._last_hsic_row_means = hsic_row_means(
                         hsic_mat.detach(),
-                        pair_mask=pair_w,
+                        pair_weights=pair_w,
                     )
                 else:
                     self._last_hsic_row_means = None
             else:
-                # HYBRID aggregation: weight ONLY descendant pairs.  The mask is
-                # derived from the DIRECTED score tensor (the asymmetric/skew term
-                # that carries the orientation), never from the gated posterior, and
-                # is always detached -- see _build_descendant_weight_mask.
-                desc_w_mask = None
-                if self.hsic_weight_descendants_only:
-                    desc_w_mask = self._build_descendant_weight_mask(score_tensor)
-
                 hsic_out = hsic_attention_weighted(
-                    source_values=combined_source,
+                    source_values=source_values,
                     residuals=residuals,
                     attention_weights=att_mean,
                     sigma=self.hsic_sigma,
-                    # HYBRID mode MUST drop the diagonal: HSIC(X_i, r_i) is
-                    # irreducible and is NOT a descendant pair, so it would enter
-                    # unweighted as a large constant and drown the signal.
-                    exclude_diagonal=self.hsic_weight_descendants_only,
+                    exclude_diagonal=False,
                     adaptive_bandwidth=self.hsic_adaptive_bandwidth,
                     mode=self.hsic_mode,
                     nhsic_epsilon=self.nhsic_epsilon,
                     source_kernel=self.hsic_kernel_source,
                     bandwidth_multipliers=self.hsic_bandwidth_multipliers,
-                    return_matrix=True,   # pair matrix is computed anyway;
-                    # stashed detached for the hsic_class/* diagnostics
-                    # (log_hsic_rows below only gates the row-means logging)
-                    descendant_mask=desc_w_mask,
+                    return_matrix=True,
                 )
                 hsic_value, hsic_mat = hsic_out
                 self._last_hsic_pair_mat = hsic_mat.detach()
@@ -2591,13 +2367,13 @@ class AttentionSelectorForecaster(pl.LightningModule):
                     # itself, so the rows sum-decompose the logged HSIC.  Detached:
                     # logging only, never part of the loss.
                     self._last_hsic_row_means = hsic_row_means(
-                        hsic_mat.detach(), pair_mask=att_mean.detach()
+                        hsic_mat.detach(), pair_weights=att_mean.detach()
                     )
                 else:
                     self._last_hsic_row_means = None
         else:
             hsic_out = hsic_cross_per_pair(
-                combined_source,
+                source_values,
                 residuals,
                 sigma=self.hsic_sigma,
                 adaptive_bandwidth=self.hsic_adaptive_bandwidth,
@@ -2605,7 +2381,7 @@ class AttentionSelectorForecaster(pl.LightningModule):
                 nhsic_epsilon=self.nhsic_epsilon,
                 source_kernel=self.hsic_kernel_source,
                 bandwidth_multipliers=self.hsic_bandwidth_multipliers,
-                pair_mask=hsic_pair_mask,
+                pair_weights=hsic_pair_weights,
                 return_matrix=self.log_hsic_rows,
             )
             if self.log_hsic_rows:
@@ -2615,14 +2391,14 @@ class AttentionSelectorForecaster(pl.LightningModule):
                     # same pair weights as the scalar aggregation.  Detached:
                     # logging only, never part of the loss.
                     self._last_hsic_row_means = hsic_row_means(
-                        hsic_mat.detach(), pair_mask=hsic_pair_mask
+                        hsic_mat.detach(), pair_weights=hsic_pair_weights
                     )
             else:
                 hsic_value = hsic_out
         # Diagnostic causal order / downstream key prior: computed from the
         # RAW off-diagonal pair matrix, independently of the loss aggregation
         # selected above (mask, attention, direction, BKD weights).
-        self._maybe_apply_causal_order(combined_source, residuals, stage)
+        self._maybe_apply_causal_order(source_values, residuals, stage)
 
         # Constraint source switch: the monitored quantity is the HSIC
         # (default) or, with source='oracle_shd', the EXPECTED SHD to the GT
@@ -2700,21 +2476,12 @@ class AttentionSelectorForecaster(pl.LightningModule):
             and self._hsic_null_calib_remaining > 0
         ):
             self._collect_hsic_null_sample(
-                combined_source=combined_source,
+                source_values=source_values,
                 residuals=residuals,
                 attention_weights=attention_weights,
                 bkd_keep_mask=bkd_keep_mask,
-                hsic_pair_mask=hsic_pair_mask,
+                hsic_pair_weights=hsic_pair_weights,
             )
-
-        if hsic_pair_mask is not None:
-            self._last_hsic_desc_kept_frac = hsic_desc_kept_frac
-            self._last_hsic_desc_cyclic = hsic_desc_cyclic
-            self._last_hsic_desc_first_order = hsic_desc_first_order
-        else:
-            self._last_hsic_desc_kept_frac = 1.0
-            self._last_hsic_desc_cyclic = False
-            self._last_hsic_desc_first_order = hsic_desc_first_order
 
         # Safeguard reference: EMA of the weighted HSIC term (detached),
         # updated on train batches only.  None when both caps are disabled.
@@ -2959,14 +2726,6 @@ class AttentionSelectorForecaster(pl.LightningModule):
                     self.log(f"{stage}_anti_adjacency_{key}",
                              float(self._last_anti_adjacency_stats[key]),
                              on_step=False, on_epoch=True)
-        if self.hsic_weight_descendants_only:
-            # Fraction of pairs currently classed as descendants, i.e. the only
-            # pairs whose attention receives gradient.  Watch for drift: -> 0
-            # means the hybrid has degenerated to the unweighted objective,
-            # -> 1 means it has degenerated to plain attention weighting.
-            self.log(f"{stage}_desc_weight_frac",
-                     float(self._last_desc_weight_frac),
-                     on_step=False, on_epoch=True)
         # Per-row (node-responsible) HSIC: mean over sources per target node.
         # NaN rows (fully excluded this batch) are skipped.
         if self.log_hsic_rows and self._last_hsic_row_means is not None:
@@ -2974,36 +2733,6 @@ class AttentionSelectorForecaster(pl.LightningModule):
                 if not torch.isnan(_v):
                     self.log(f"{stage}_hsic_row_{_i}", _v,
                              on_step=False, on_epoch=True)
-        # Descendant-exclusion diagnostics.  NOTE: with masking active the
-        # ``{stage}_hsic`` value above is a MASKED mean, so its normalisation
-        # set drifts as the learned graph changes and it is NOT comparable
-        # across epochs.  ``kept_frac`` tells you how much of the pair set is
-        # still contributing (a collapse toward 0 kills the structural signal),
-        # and ``cyclic`` flags a thresholded graph containing a cycle, which
-        # inflates the descendant closure.
-        if self.hsic_exclude_descendants:
-            self.log(
-                f"{stage}_hsic_desc_kept_frac",
-                float(self._last_hsic_desc_kept_frac),
-                on_step=False, on_epoch=True,
-            )
-            self.log(
-                f"{stage}_hsic_desc_cyclic",
-                float(self._last_hsic_desc_cyclic),
-                on_step=False, on_epoch=True,
-            )
-            self.log(
-                f"{stage}_hsic_desc_first_order",
-                float(self._last_hsic_desc_first_order),
-                on_step=False, on_epoch=True,
-            )
-            # Effective edge-dropout probability applied at the last mask build
-            # (0.0 in eval unless hsic_descendant_dropout_eval is set).
-            self.log(
-                f"{stage}_hsic_desc_edge_dropout",
-                float(self._last_hsic_desc_edge_dropout),
-                on_step=False, on_epoch=True,
-            )
         if self.hsic_bkd_exclude_dropped:
             self.log(
                 f"{stage}_hsic_bkd_kept_frac",
@@ -3275,19 +3004,8 @@ class AttentionSelectorForecaster(pl.LightningModule):
 
 
     # ------------------------------------------------------------------
-    # Descendant-excluding HSIC mask
+    # Direction-gate helpers
     # ------------------------------------------------------------------
-
-    # Self-attention types whose score tensor is a DIRECTED edge posterior
-    # (existence gate x direction gate), from which "descendant" is well
-    # defined.  Symmetric / undirected scores cannot orient an edge, so the
-    # descendant set would be meaningless there.
-    _DIRECTED_SELF_ATTENTION_TYPES = (
-        "GatedSelfAttention",
-        # Score tensor = the step's hard (existence x order) DAG.
-        "OrderFactorizedSelfAttention",
-    )
-
     def _direction_gate_module(self):
         """Inner self-attention module exposing the direction gate.
 
@@ -3445,52 +3163,6 @@ class AttentionSelectorForecaster(pl.LightningModule):
             b.to(self.device) if torch.is_tensor(b) else b for b in batch
         ]
 
-    def _build_descendant_weight_mask(
-        self,
-        score_tensor: Optional[torch.Tensor],
-    ) -> Optional[torch.Tensor]:
-        """Detached 0/1 mask marking DESCENDANT pairs, for hybrid aggregation.
-
-        ``1`` where source ``j`` is a descendant of target ``i`` (those pairs get
-        attention-weighted), ``0`` elsewhere (those enter unweighted).  This is
-        the exact complement of ``build_hsic_pair_mask``'s "kept" set, so the
-        closure logic -- hardening, transitive closure, two-cycle resolution --
-        is shared rather than re-derived.
-
-        The source is the DIRECTED score tensor: its asymmetric (skew) term is
-        what carries edge orientation, and unlike the gated posterior it does
-        not shrink as attention collapses, so the mask cannot be dissolved by
-        the very collapse it is meant to police.
-
-        Returns ``None`` when no mask can be built (no/multi-head score tensor),
-        in which case the caller degrades to plain attention weighting.
-        """
-        if score_tensor is None or not isinstance(score_tensor, torch.Tensor):
-            return None
-        if score_tensor.dim() != 2:
-            return None
-
-        try:
-            keep_mask, kept_frac, _cyclic = build_hsic_pair_mask(
-                score_tensor=score_tensor.detach(),
-                s_seq_len=self.S_seq_len,
-                homogeneous_nodes=self.homogeneous_nodes,
-                threshold=self.hsic_descendant_threshold,
-                hops=self.hsic_descendant_hops,
-                # The diagonal is handled by ``exclude_diagonal`` in the
-                # aggregation itself; keep it out of the descendant set.
-                exclude_self=False,
-                excluded_weight=0.0,
-            )
-        except (ValueError, RuntimeError) as e:   # pragma: no cover - guard
-            logger.warning(f"hybrid descendant mask unavailable: {e}")
-            return None
-
-        # keep_mask is 1 on NON-descendants -> invert to get the descendant set.
-        desc = (1.0 - keep_mask).detach()
-        self._last_desc_weight_frac = float(1.0 - kept_frac)
-        return desc
-
     # ------------------------------------------------------------------
     # Raw causal-order estimation and key scaling
     # ------------------------------------------------------------------
@@ -3498,12 +3170,12 @@ class AttentionSelectorForecaster(pl.LightningModule):
     @torch.no_grad()
     def _estimate_causal_order(
         self,
-        combined_source: torch.Tensor,
+        source_values: torch.Tensor,
         residuals: torch.Tensor,
     ):
         """Estimate node order from the raw, unweighted off-diagonal HSIC."""
         return estimate_hsic_causal_order(
-            source_values=combined_source.detach(),
+            source_values=source_values.detach(),
             residuals=residuals.detach(),
             method=self.causal_order_method,
             diagonal_offset=(0 if self.homogeneous_nodes else self.S_seq_len),
@@ -3519,14 +3191,14 @@ class AttentionSelectorForecaster(pl.LightningModule):
 
     def _maybe_apply_causal_order(
         self,
-        combined_source: torch.Tensor,
+        source_values: torch.Tensor,
         residuals: torch.Tensor,
         stage: str,
     ) -> None:
         """Log the diagnostic order estimate and update its downstream prior."""
         if not self.causal_order_enabled:
             return
-        estimate = self._estimate_causal_order(combined_source, residuals)
+        estimate = self._estimate_causal_order(source_values, residuals)
         self._last_causal_order = estimate
         if self.causal_order_log_scores:
             for i, value in enumerate(estimate.scores):
@@ -3651,190 +3323,6 @@ class AttentionSelectorForecaster(pl.LightningModule):
         self.log("train_hsic_key_scale_strength", float(strength),
                  on_step=False, on_epoch=True)
 
-    def _build_hsic_descendant_mask(
-        self,
-        score_tensor: Optional[torch.Tensor],
-    ) -> Tuple[Optional[torch.Tensor], float, bool, bool]:
-        """Build the detached HSIC pair mask that excludes ``Desc(i) U {i}``.
-
-        Returns ``(mask, kept_frac, is_cyclic, first_order)``; the last flag
-        is True when the threshold-mode mask was DEGRADED to direct children
-        (hops=1) because the full closure was cyclic or starving.  ``mask is
-        None`` means "no
-        masking this step" Ã¢â‚¬â€ the HSIC term then falls back to the plain mean, so
-        every guard below degrades gracefully to the pre-feature behaviour.
-
-        Guards, in order:
-          1. feature off, or the self-attention block has no directed posterior;
-          2. no score tensor available, or it is not 2-D (multi-head);
-          3. warmup: the learned adjacency is still ~random early on, and
-             masking on a wrong graph would delete exactly the parent signal we
-             are trying to find (self-confirmation risk).  The countdown starts
-             at ``self._descendant_warmup_anchor`` rather than at epoch 0, so
-             the adaptive trainer can anchor it to the first epoch of the FIRST
-             structure phase Ã¢â‚¬â€ the epochs that actually train the structure Ã¢â‚¬â€
-             instead of having it silently expire during the (long) reconstruct
-             warmup.  ``anchor is None`` means the warmup was already served;
-          4. degrade/fallback: when the full closure is cyclic or would
-             starve the objective (kept_frac < min_kept_frac), threshold mode
-             rebuilds the mask with hops=1 (direct children only) when
-             ``hsic_descendant_degrade_first_order`` is set; only if even the
-             first-order mask starves do we fall back to no masking and log it.
-        """
-        if not (self.hsic_exclude_descendants and self._descendant_mask_supported):
-            self._last_hsic_desc_edge_dropout = 0.0
-            return None, 1.0, False, False
-
-        if score_tensor is None or not isinstance(score_tensor, torch.Tensor):
-            return None, 1.0, False, False
-        if score_tensor.dim() != 2:
-            # Multi-head posteriors have no single (target, source) adjacency.
-            return None, 1.0, False, False
-
-        anchor = self._descendant_warmup_anchor
-        if (
-            anchor is not None
-            and (self.current_epoch - anchor) < self.hsic_descendant_warmup_epochs
-        ):
-            self._last_hsic_desc_edge_dropout = 0.0
-            return None, 1.0, False, False
-
-        # Order-factorized ATTACHED exclusion (ablation): soft, differentiable
-        # mask 1 - desc_soft from the relaxed (pi * M) closure; diagonal 0.
-        # The detached default falls through to the hard path below, where
-        # score_tensor is the step's hard (existence x order) DAG.
-        # getattr chain: unit tests drive this method on a bare namespace.
-        oa_get = getattr(getattr(self, "model", None), "order_attention", None)
-        oa = oa_get() if callable(oa_get) else None
-        if oa is not None and getattr(oa, "exclusion_attached", False):
-            desc = oa.soft_descendant_scores()
-            mask = 1.0 - desc
-            if self.hsic_descendant_exclude_self:
-                mask = mask * (1.0 - torch.eye(
-                    mask.shape[0], device=mask.device, dtype=mask.dtype))
-            self._last_hsic_desc_edge_dropout = 0.0
-            kept_frac = float(mask.detach().mean().item())
-            if kept_frac < self.hsic_descendant_min_kept_frac:
-                logger.warning(
-                    "Attached order exclusion would keep only %.1f%% of pair "
-                    "weight (< min_kept_frac=%.1f%%); unmasked HSIC this step.",
-                    100.0 * kept_frac, 100.0 * self.hsic_descendant_min_kept_frac,
-                )
-                return None, kept_frac, False, False
-            return mask, kept_frac, False, False
-
-        score = score_tensor.detach()
-
-        # Edge dropout is a TRAIN-time perturbation only (unless explicitly
-        # opted into for eval): the val mask stays deterministic so val_hsic
-        # remains a comparable reference curve across epochs and arms.
-        edge_p = (
-            # getattr defaults: unit tests drive this method on a bare
-            # namespace carrying only the pre-feature attributes.
-            getattr(self, "hsic_descendant_edge_dropout", 0.0)
-            if (getattr(self, "training", True)
-                or getattr(self, "hsic_descendant_dropout_eval", False))
-            else 0.0
-        )
-        self._last_hsic_desc_edge_dropout = edge_p
-
-        # Optional EMA smoothing: stops the mask from thrashing between batches
-        # when edge posteriors sit near the threshold.
-        if self.hsic_descendant_ema > 0.0:
-            beta = self.hsic_descendant_ema
-            prev = self._descendant_ema_score
-            if prev is None or prev.shape != score.shape:
-                self._descendant_ema_score = score.clone()
-            else:
-                self._descendant_ema_score = (
-                    beta * prev.to(score.device) + (1.0 - beta) * score
-                )
-            score = self._descendant_ema_score
-
-        first_order = False
-        try:
-            if self.hsic_descendant_mode == "budget":
-                # Budgeted variant: rank the pairs by the soft descendant score
-                # and exclude the top budget_frac.  The cap IS the collapse
-                # guard, so the mask triggers every step.
-                mask, kept_frac, is_cyclic = build_hsic_pair_mask_budgeted(
-                    score_tensor=score,
-                    s_seq_len=self.S_seq_len,
-                    homogeneous_nodes=self.homogeneous_nodes,
-                    budget_frac=self.hsic_descendant_budget_frac,
-                    per_row=self.hsic_descendant_per_row,
-                    exclude_self=self.hsic_descendant_exclude_self,
-                    excluded_weight=self.hsic_descendant_weight,
-                    tnorm=self.hsic_descendant_tnorm,
-                    hops=self.hsic_descendant_hops,
-                    confident_score=getattr(
-                        self, "hsic_descendant_confident_score", None),
-                )
-            else:
-                mask, kept_frac, is_cyclic = build_hsic_pair_mask(
-                    score_tensor=score,
-                    s_seq_len=self.S_seq_len,
-                    homogeneous_nodes=self.homogeneous_nodes,
-                    threshold=self.hsic_descendant_threshold,
-                    hops=self.hsic_descendant_hops,
-                    exclude_self=self.hsic_descendant_exclude_self,
-                    excluded_weight=self.hsic_descendant_weight,
-                    edge_dropout=edge_p,
-                )
-        except ValueError as exc:
-            # Shape inconsistency: never break training over a diagnostic mask.
-            logger.warning(
-                "Descendant HSIC mask skipped (%s). Falling back to unmasked HSIC.",
-                exc,
-            )
-            return None, 1.0, False, False
-
-        # The collapse guard is a THRESHOLD-mode concern: in budget mode the
-        # cap itself bounds the exclusion, so the guard would fire spuriously.
-        if self.hsic_descendant_mode == "threshold":
-            starved = kept_frac < self.hsic_descendant_min_kept_frac
-            if (
-                self.hsic_descendant_degrade_first_order
-                and self.hsic_descendant_hops != 1   # already first-order
-                and (is_cyclic or starved)
-            ):
-                # Graded fallback: the full closure is unresolvable (cyclic
-                # hardened graph) or starves the objective, so rebuild with
-                # hops=1.  First-order exclusion cannot explode (at most the
-                # out-degree per row) and still removes the strongest
-                # irreducible terms, which attenuate per hop.
-                logger.warning(
-                    "Descendant HSIC mask degraded to FIRST-ORDER (hops=1): "
-                    "the full closure is %s.",
-                    "cyclic" if is_cyclic else
-                    f"starving (kept {100.0 * kept_frac:.1f}% of pairs)",
-                )
-                mask, kept_frac, _ = build_hsic_pair_mask(
-                    score_tensor=score,
-                    s_seq_len=self.S_seq_len,
-                    homogeneous_nodes=self.homogeneous_nodes,
-                    threshold=self.hsic_descendant_threshold,
-                    hops=1,
-                    exclude_self=self.hsic_descendant_exclude_self,
-                    excluded_weight=self.hsic_descendant_weight,
-                    edge_dropout=edge_p,
-                )
-                first_order = True
-                starved = kept_frac < self.hsic_descendant_min_kept_frac
-            if starved:
-                logger.warning(
-                    "Descendant HSIC mask%s would keep only %.1f%% of pairs "
-                    "(< min_kept_frac=%.1f%%) -- the learned graph is too dense "
-                    "and the structural signal would collapse. Falling back to "
-                    "unmasked HSIC for this step.",
-                    " (first-order)" if first_order else "",
-                    100.0 * kept_frac,
-                    100.0 * self.hsic_descendant_min_kept_frac,
-                )
-                return None, kept_frac, is_cyclic, first_order
-
-        return mask, kept_frac, is_cyclic, first_order
-
     # ------------------------------------------------------------------
     # Acyclicity helper (mirrors SingleCausalForecaster)
     # ------------------------------------------------------------------
@@ -3856,7 +3344,7 @@ class AttentionSelectorForecaster(pl.LightningModule):
         return dhsic_residual_loss(residuals, sigma=sigma)
 
     @log_residual_bandwidths
-    def freeze_hsic_bandwidth(self, combined_source, residuals) -> None:
+    def freeze_hsic_bandwidth(self, source_values, residuals) -> None:
         """Latch per-variable median-heuristic bandwidths for this phase.
 
         Called lazily on the first train batch of a phase whose config sets
@@ -3872,8 +3360,8 @@ class AttentionSelectorForecaster(pl.LightningModule):
                 for j in range(sig_res.shape[0]):
                     report_residual_bandwidth(sig_res[j], j, "frozen")
             else:
-                sig_src = torch.stack([_median_bandwidth(combined_source[:, i].detach())
-                                       for i in range(combined_source.shape[1])])
+                sig_src = torch.stack([_median_bandwidth(source_values[:, i].detach())
+                                       for i in range(source_values.shape[1])])
                 sig_res = torch.stack([report_residual_bandwidth(
                     _median_bandwidth(residuals[:, j].detach()), j, "frozen")
                                        for j in range(residuals.shape[1])])
@@ -3892,7 +3380,7 @@ class AttentionSelectorForecaster(pl.LightningModule):
             float(sig_res.median()),
         )
 
-    def update_running_hsic_bandwidth(self, combined_source, residuals) -> None:
+    def update_running_hsic_bandwidth(self, source_values, residuals) -> None:
         """Fold one batch into the running bandwidth and apply it.
 
         The clamped running sigmas become ``hsic_sigma`` (adaptive off) so
@@ -3900,7 +3388,7 @@ class AttentionSelectorForecaster(pl.LightningModule):
         the EMA keeps updating but ``hsic_sigma`` is left untouched.
         """
         rb = self.hsic_running_bw
-        raw_res, sig_src, sig_res = rb.update(combined_source, residuals)
+        raw_res, sig_src, sig_res = rb.update(source_values, residuals)
         for j in range(raw_res.shape[0]):
             report_residual_bandwidth(raw_res[j], j, "batch_raw")
             report_residual_bandwidth(sig_res[j], j, "running")
@@ -4197,11 +3685,11 @@ class AttentionSelectorForecaster(pl.LightningModule):
     # ------------------------------------------------------------------
     def _hsic_permutation_replicates(
         self,
-        combined_source: torch.Tensor,
+        source_values: torch.Tensor,
         residuals: torch.Tensor,
         attention_weights: Optional[torch.Tensor],
         bkd_keep_mask: Optional[torch.Tensor],
-        hsic_pair_mask: Optional[torch.Tensor],
+        hsic_pair_weights: Optional[torch.Tensor],
         n_perms: int,
         generator: torch.Generator,
     ) -> list:
@@ -4210,7 +3698,7 @@ class AttentionSelectorForecaster(pl.LightningModule):
         The residuals are permuted across the batch dimension (destroying any
         residual/source dependence -- equivalent to permuting the source
         observations) and re-aggregated through the SAME path the objective
-        uses (softmax / attention-weighted / masked mean) with the SAME
+        uses (softmax / attention-weighted / weighted mean) with the SAME
         detached pair weights and BKD keep mask, so the null matches the
         current regime.  Everything is detached; the caller's RNG is untouched
         (permutations come exclusively from ``generator``).
@@ -4269,7 +3757,7 @@ class AttentionSelectorForecaster(pl.LightningModule):
             elif self.use_attention_weighted_hsic and att_mean is not None:
                 if getattr(self, "hsic_direction", False):
                     v = hsic_direction_weighted(
-                        source_values=combined_source.detach(),
+                        source_values=source_values.detach(),
                         residuals=res_p,
                         direction=att_mean,
                         return_matrix=False,
@@ -4277,7 +3765,7 @@ class AttentionSelectorForecaster(pl.LightningModule):
                     )
                 elif self.hsic_softmax:
                     v = hsic_attention_softmax(
-                        source_values=combined_source.detach(),
+                        source_values=source_values.detach(),
                         residuals=res_p,
                         attention_weights=att_mean,
                         return_matrix=False,
@@ -4290,19 +3778,18 @@ class AttentionSelectorForecaster(pl.LightningModule):
                     )
                 else:
                     v = hsic_attention_weighted(
-                        source_values=combined_source.detach(),
+                        source_values=source_values.detach(),
                         residuals=res_p,
                         attention_weights=att_mean,
-                        exclude_diagonal=self.hsic_weight_descendants_only,
+                        exclude_diagonal=False,
                         return_matrix=False,
-                        descendant_mask=None,
                         **hsic_kw,
                     )
             else:
                 v = hsic_cross_per_pair(
-                    combined_source.detach(),
+                    source_values.detach(),
                     res_p,
-                    pair_mask=hsic_pair_mask,
+                    pair_weights=hsic_pair_weights,
                     return_matrix=False,
                     **hsic_kw,
                 )
@@ -4314,11 +3801,11 @@ class AttentionSelectorForecaster(pl.LightningModule):
     @torch.no_grad()
     def _collect_hsic_null_sample(
         self,
-        combined_source: torch.Tensor,
+        source_values: torch.Tensor,
         residuals: torch.Tensor,
         attention_weights: Optional[torch.Tensor],
         bkd_keep_mask: Optional[torch.Tensor],
-        hsic_pair_mask: Optional[torch.Tensor],
+        hsic_pair_weights: Optional[torch.Tensor],
     ) -> None:
         """Accumulate permutation-null HSIC replicates from ONE train batch.
 
@@ -4335,11 +3822,11 @@ class AttentionSelectorForecaster(pl.LightningModule):
             )
             self._hsic_null_samples.extend(
                 self._hsic_permutation_replicates(
-                    combined_source=combined_source,
+                    source_values=source_values,
                     residuals=residuals,
                     attention_weights=attention_weights,
                     bkd_keep_mask=bkd_keep_mask,
-                    hsic_pair_mask=hsic_pair_mask,
+                    hsic_pair_weights=hsic_pair_weights,
                     n_perms=self.hsic_calib_perms,
                     generator=gen,
                 )
@@ -4393,7 +3880,6 @@ class AttentionSelectorForecaster(pl.LightningModule):
         distribution: str = "gaussian",
         seed: int = 20240817,
         perms_per_batch: int = 20,
-        mask_consistent: bool = False,
     ) -> Optional[Dict[str, Any]]:
         """Monte Carlo estimate of the structural objective's NULL distribution.
 
@@ -4413,16 +3899,8 @@ class AttentionSelectorForecaster(pl.LightningModule):
         is recorded for provenance; only "gaussian" is currently supported).
 
         The residuals/sources are computed as in ``_step`` WITHOUT the
-        cross-fit fold and WITHOUT BKD / descendant masks (eval forward: BKD
-        is off), i.e. the null matches the unmasked ``val_hsic``-style
-        reference aggregation.
-
-        ``mask_consistent=True`` (``null_estimation.mask_consistent``) adds
-        one diagnostic per estimation round:
-
-        * ``hsic/null_mean_masked`` -- the SAME permutation replicates
-          re-aggregated through the CURRENT descendant mask, so masked arms
-          can form the honest ``train_hsic / null`` ratio.
+        cross-fit fold and WITHOUT BKD (eval forward: BKD is off), i.e. the
+        null matches the ``val_hsic``-style reference aggregation.
 
         The result is stored on ``self.hsic_null_stats`` and logged
         (``hsic/null_mean`` / ``hsic/null_std`` / ``hsic/null_n``) for the CSV
@@ -4447,7 +3925,6 @@ class AttentionSelectorForecaster(pl.LightningModule):
         was_training = self.training
         self.eval()
         samples: list = []
-        samples_masked: list = []
         n_forwards = 0
         # Forward-pass budget: bounds the cost when batches yield few finite
         # replicates (degenerate batches are skipped rather than looped on).
@@ -4472,18 +3949,18 @@ class AttentionSelectorForecaster(pl.LightningModule):
                 x_target = torch.nan_to_num(x_val)
                 residuals = x_target.squeeze() - pred_x.squeeze()
                 if self.homogeneous_nodes:
-                    combined_source = x_target.squeeze()
+                    source_values = x_target.squeeze()
                 else:
-                    combined_source = torch.cat(
+                    source_values = torch.cat(
                         [S[:, :, self.val_idx], x_target.squeeze()], dim=1
                     )
                 samples.extend(
                     self._hsic_permutation_replicates(
-                        combined_source=combined_source,
+                        source_values=source_values,
                         residuals=residuals,
                         attention_weights=attention_weights,
                         bkd_keep_mask=None,
-                        hsic_pair_mask=None,
+                        hsic_pair_weights=None,
                         n_perms=min(
                             int(perms_per_batch),
                             int(num_samples) - len(samples),
@@ -4491,36 +3968,6 @@ class AttentionSelectorForecaster(pl.LightningModule):
                         generator=gen,
                     )
                 )
-                if mask_consistent:
-                    # Mask-consistent null: the SAME permutations re-aggregated
-                    # through the CURRENT descendant mask (eval mode: no edge
-                    # dropout, warmup/degrade guards honoured).
-                    try:
-                        get_score = getattr(
-                            self.model, "get_score_tensor_for_sparsity", None)
-                        score_tensor = get_score() if callable(get_score) else None
-                        cur_mask = None
-                        if score_tensor is not None:
-                            cur_mask = self._build_hsic_descendant_mask(
-                                score_tensor)[0]
-                        if cur_mask is not None:
-                            samples_masked.extend(
-                                self._hsic_permutation_replicates(
-                                    combined_source=combined_source,
-                                    residuals=residuals,
-                                    attention_weights=attention_weights,
-                                    bkd_keep_mask=None,
-                                    hsic_pair_mask=cur_mask,
-                                    n_perms=min(
-                                        int(perms_per_batch),
-                                        int(num_samples) - len(samples_masked),
-                                    ),
-                                    generator=gen,
-                                )
-                            )
-                    except Exception as exc:  # never break the estimation
-                        logger.warning(
-                            "null_estimation masked replicate skipped: %s", exc)
         finally:
             if was_training:
                 self.train()
@@ -4550,14 +3997,6 @@ class AttentionSelectorForecaster(pl.LightningModule):
             self.log("hsic/null_mean", mean, on_step=False, on_epoch=True)
             self.log("hsic/null_std", std, on_step=False, on_epoch=True)
             self.log("hsic/null_n", float(arr.size), on_step=False, on_epoch=True)
-            if mask_consistent:
-                if samples_masked:
-                    sm = np.asarray(samples_masked, dtype=np.float64)
-                    self.log("hsic/null_mean_masked", float(sm.mean()),
-                             on_step=False, on_epoch=True)
-                    self.log("hsic/null_std_masked",
-                             float(sm.std(ddof=1)) if sm.size > 1 else 0.0,
-                             on_step=False, on_epoch=True)
         except Exception as exc:
             logger.warning("null_estimation logging skipped: %s", exc)
         logger.info(
@@ -5309,9 +4748,8 @@ class AttentionSelectorForecaster(pl.LightningModule):
 
     @log_residual_bandwidths
     def _lean_hsic(self, S, X, overrides=None):
-        """HSIC term of ONE grad-enabled forward, using the stashed
-        structural pair mask (descendant mask, no BKD) and, when latched,
-        the phase's frozen bandwidths.
+        """HSIC term of ONE grad-enabled forward, matching the aggregation of
+        ``_step`` and, when latched, the phase's frozen bandwidths.
 
         When the attention-weighted aggregation is active
         (``hsic_aggregation: attw_softmax``), the SAME weighted aggregation
@@ -5344,8 +4782,8 @@ class AttentionSelectorForecaster(pl.LightningModule):
             x_val = torch.cat([S[:, :, self.val_idx], x_val], dim=1)
         x_target = torch.nan_to_num(x_val)
         residuals = x_target.squeeze() - pred.squeeze()
-        combined = (x_target.squeeze() if self.homogeneous_nodes else
-                    torch.cat([S[:, :, self.val_idx], x_target.squeeze()], dim=1))
+        source_values = (x_target.squeeze() if self.homogeneous_nodes else
+                         torch.cat([S[:, :, self.val_idx], x_target.squeeze()], dim=1))
         if self._hsic_bw_frozen_sigmas is not None:
             sigma, adaptive = self._hsic_bw_frozen_sigmas, False
         else:
@@ -5359,10 +4797,9 @@ class AttentionSelectorForecaster(pl.LightningModule):
             and getattr(self, "hsic_softmax", False)
             and att is not None
             and att.dim() == 3
-            and self._last_probe_pair_mask is None  # no descendant mask
         ):
             return hsic_attention_softmax(
-                source_values=combined,
+                source_values=source_values,
                 residuals=residuals,
                 attention_weights=att.mean(dim=0),
                 sigma=sigma,
@@ -5386,7 +4823,7 @@ class AttentionSelectorForecaster(pl.LightningModule):
             dir_w = getattr(inner_self, "last_direction_deterministic", None)
             if dir_w is not None:
                 return hsic_direction_weighted(
-                    source_values=combined,
+                    source_values=source_values,
                     residuals=residuals,
                     direction=dir_w,
                     sigma=sigma,
@@ -5399,7 +4836,6 @@ class AttentionSelectorForecaster(pl.LightningModule):
             getattr(self, "use_attention_weighted_hsic", False)
             and not getattr(self, "hsic_softmax", False)
             and not getattr(self, "hsic_direction", False)
-            and not self.hsic_weight_descendants_only
             and att is not None
             and att.dim() == 3
         ):
@@ -5407,7 +4843,7 @@ class AttentionSelectorForecaster(pl.LightningModule):
             # the ``attw`` branch of ``_step`` (diagonal weight is exactly 0
             # on the gated posterior, so no diagonal exclusion is needed).
             return hsic_attention_weighted(
-                source_values=combined,
+                source_values=source_values,
                 residuals=residuals,
                 attention_weights=att.mean(dim=0),
                 sigma=sigma,
@@ -5419,11 +4855,10 @@ class AttentionSelectorForecaster(pl.LightningModule):
                 bandwidth_multipliers=self.hsic_bandwidth_multipliers,
             )
         return hsic_cross_per_pair(
-            combined, residuals, sigma=sigma, adaptive_bandwidth=adaptive,
+            source_values, residuals, sigma=sigma, adaptive_bandwidth=adaptive,
             mode=self.hsic_mode, nhsic_epsilon=self.nhsic_epsilon,
             source_kernel=self.hsic_kernel_source,
             bandwidth_multipliers=self.hsic_bandwidth_multipliers,
-            pair_mask=self._last_probe_pair_mask,
         )
 
     # ------------------------------------------------------------------
@@ -5567,14 +5002,14 @@ class AttentionSelectorForecaster(pl.LightningModule):
         return target, target - pred.squeeze()
 
     @log_residual_bandwidths
-    def _anti_adjacency_hsic(self, S, X, overrides=None, causal=None, keep=None):
+    def _anti_adjacency_hsic(self, S, X, overrides=None, causal=None, key_keep=None):
         """Order log-ratio of this step (lower = better order).
 
-        Gathers model state (residuals, order mask M, selector pi, bandwidths,
-        null scale, graph supports) and calls
+        Gathers model state (residuals, order mask, selector probabilities,
+        bandwidths, null scale, graph supports) and calls
         ``structural_losses.anti_adjacency_loss`` (or ``joint_nd_loss``).
-        ``causal``: precomputed ``(target, residuals)``; ``keep``: BKD keep
-        vector.  Stores stats in ``_last_anti_adjacency_stats`` and surgery
+        ``causal``: precomputed ``(target, residuals)``; ``key_keep``: BKD
+        keep vector.  Stores stats in ``_last_anti_adjacency_stats`` and surgery
         paths in ``_c_*_loss`` / ``_a_*_loss``.
         """
         cfg = self.anti_adjacency
@@ -5585,13 +5020,16 @@ class AttentionSelectorForecaster(pl.LightningModule):
         oa = self.model.order_attention()
         # Causal relaxed order of the step, already cut per
         # gradient_flow ``order_loss.weight`` by the order block.
-        M = oa._last_M
+        order_mask = oa._last_M
         hard_nd = cfg.nd == "hard"
         if hard_nd:
             # Hard order of this step forward, relaxed order backward (ST).
-            M = oa._last_M_hard.to(M) + M - M.detach()
+            order_mask = (oa._last_M_hard.to(order_mask)
+                          + order_mask - order_mask.detach())
         # nd=hard: ND(i) = every earlier node; G_S must not censor the tests.
-        pi = torch.ones_like(oa._last_pi) if hard_nd else oa._last_pi.detach()
+        selector_probabilities = (
+            torch.ones_like(oa._last_pi) if hard_nd else oa._last_pi.detach()
+        )
         if self._hsic_bw_frozen_sigmas is not None:
             sigma, adaptive = self._hsic_bw_frozen_sigmas, False
         else:
@@ -5601,20 +5039,20 @@ class AttentionSelectorForecaster(pl.LightningModule):
         agg = getattr(self, "_hsic_agg", None)
         if agg is not None and agg.active and torch.is_grad_enabled():
             # Aggregated mode (train): value = global objective of the epoch,
-            # gradient = minibatch surrogate (residual path) + M path.
+            # gradient = minibatch surrogate (residual path) + order-mask path.
             self._last_anti_adjacency_stats = agg.stats()
             if surgery:
                 # Path split for order-path surgery (first order and the
-                # unrolled refit pass): residual = surrogate, weight = M path.
-                paths = agg.step_paths(target, r_c, M)
+                # unrolled refit pass): residual = surrogate, weight = order mask.
+                paths = agg.step_paths(target, r_c, order_mask)
                 for key, value in paths.items():
                     setattr(self, f"_{key}_loss", value)
                 return paths["c_path"]
-            return agg.step_loss(target, r_c, M)
+            return agg.step_loss(target, r_c, order_mask)
 
         if cfg.test == "joint":
-            loss, stats, paths = joint_nd_loss(target, r_c, M, cfg, sigma, adaptive,
-                                               keep=keep, surgery=surgery)
+            loss, stats, paths = joint_nd_loss(target, r_c, order_mask, cfg, sigma, adaptive,
+                                               key_keep=key_keep, surgery=surgery)
         else:
             r_a = None
             if cfg.mode == "legacy_anticausal":
@@ -5627,13 +5065,15 @@ class AttentionSelectorForecaster(pl.LightningModule):
             if cfg.support == "graph":
                 from causaliT.training.forecaster_utils.order_path_training import graph_supports
                 graph = graph_supports(
-                    oa.last_M_actual_hard.to(device=M.device, dtype=M.dtype))
+                    oa.last_M_actual_hard.to(device=order_mask.device,
+                                               dtype=order_mask.dtype))
             kernel = KernelOpts(
                 sigma=sigma, adaptive=adaptive, mode=self.hsic_mode,
                 nhsic_epsilon=self.nhsic_epsilon, source_kernel=self.hsic_kernel_source,
                 bandwidth_multipliers=self.hsic_bandwidth_multipliers)
             loss, stats, paths = anti_adjacency_loss(
-                target, r_c, M, pi, cfg, kernel, r_a=r_a, nu_global=nu, keep=keep,
+                target, r_c, order_mask, selector_probabilities, cfg, kernel,
+                r_a=r_a, nu_global=nu, key_keep=key_keep,
                 graph=graph, surgery=surgery,
                 anticausal_surgery=getattr(self, "order_anticausal_surgery", False))
         for key, value in paths.items():
@@ -6048,7 +5488,6 @@ class AttentionSelectorForecaster(pl.LightningModule):
                 inner_weight_decay=self._gate_inner_wd,
                 accept_margin=self._gate_margin,
                 seed=self.global_step,
-                pair_mask=self._last_probe_pair_mask,
             )
             accepted = res.accepted[entry["gi"]]
             cc.finalize(entry, accepted)

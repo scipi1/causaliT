@@ -134,11 +134,9 @@ Derived from the code, not measured.
 - `hsic_aggregation` must be `plain`.
 - Requires `self_attention_type: OrderFactorizedSelfAttention` and
   `homogeneous_nodes: true`.
-- `hsic_exclude_descendants: true` is rejected at init. The order weighting
-  already down-weights descendants softly in $C$ (exactly only for a hard
-  order). A graph-based hard descendant mask must never be applied to $A$
-  ($A$ IS the descendant signal); a C-only mask is conceivable but not
-  implemented. The `hsic_descendant_*` keys are ignored.
+- Descendant exclusion was removed. `hsic_exclude_descendants` and every
+  `hsic_descendant_*` key are rejected. The order mask itself defines the
+  earlier/non-descendant tests; no adjacency closure is computed.
 - Validation stage computes the loss as a no-grad probe.
 
 ## 8. Two selectors (reconstruction / structural)
@@ -153,7 +151,7 @@ NEVER multiply: each forward applies exactly one of them.
 | reconstruction (warmup / reconstruct) | $G_R$ (times $M_{hard}$ if `use_order_in_recon`) |
 | structure (both orientations) | $G_S \odot M$ if `toggle_on_struct_att_selector`, else $G_R \odot M$ |
 
-Gate type: reconstruction forwards use `adaptive_training.recon_gates`; structure forwards use `adaptive_training.structure.struct_gates` (`soft` = Hard-Concrete, default; `hard` = straight-through Bernoulli of the learned pi, same draw as the sampled exclusion graph). Set both to the same value for hard-hard / soft-soft runs.
+Gate type: reconstruction forwards use `adaptive_training.recon_gates`; structure forwards use `adaptive_training.structure.struct_gates` (`soft` = Hard-Concrete, default; `hard` = straight-through Bernoulli of the learned pi, same draw as the sampled structural edge). Set both to the same value for hard-hard / soft-soft runs.
 
 | `toggle_on_recon_att_selector` | `toggle_on_struct_att_selector` | Behaviour |
 |---|---|---|
@@ -177,7 +175,7 @@ Gate type: reconstruction forwards use `adaptive_training.recon_gates`; structur
   second copy (also after a checkpoint reload). Observed with the uniform
   init (`adaptive_aa_ss`): $G_S$ barely moves and a dense structure forward
   gives no order signal ($C \approx A$).
-- Learned graph (posterior, exclusion graph, `_last_pi`, DAG metrics):
+- Learned graph (posterior, `_last_pi`, DAG metrics):
   $\pi_S \odot M$ when $G_S$ is on, $\pi_R \odot M$ otherwise. The AA pair
   weights $w = \mathrm{sg}(\pi)$ follow the same rule.
 - Legacy configs / checkpoints: `variable_selection_objective: recon` and

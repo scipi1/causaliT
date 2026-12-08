@@ -117,13 +117,12 @@ training:
 
 The HSIC centered kernel is exactly blind to prediction changes that are constant across samples. In a toy with independent random values, a query-row write changed a node's prediction by $-0.835$ on *every* sample ($\text{std} \approx 10^{-7}$) and the HSIC row moved by $\sim 10^{-9}$. Implication: a commit can improve MSE and still be invisible to the gate ($\Delta H_i \approx 0$). Real (dependent) data is not in this degenerate regime — the Phase-0 teleportation test showed clear per-row signal — but near-collinear value embeddings could partially hide moves. Mitigation if observed: add $\Delta\text{MSE}_i$ as a gate diagnostic (or secondary criterion).
 
-#### LOO / descendant-mask compatibility
+#### Probe pair weights after the mask cleanup
 
-The pair weights in `_step` are `descendant_mask × BKD_keep × loo_gamma` (all detached). For both bilevel tiers, the mask is treated as a property of the **current committed structure**, fixed within the step: `_step` stashes `_last_probe_pair_mask = descendant × loo_gamma` (**without** the BKD factor — probes and virtual passes run with BKD off, so a dropped-in-train key stays a valid candidate), and (a) the probe's `H_i` rows and (b) the unrolled shadow's virtual HSIC both use it. Consequences:
-
-- Objective consistency: proposal, acceptance, and training measure the same masked HSIC.
-- LOO/descendant state is never recomputed inside probes or virtual passes (no `_maybe_update_loo_gamma` calls there); the detached incumbent mask is reused for BOTH arms, keeping the comparison paired.
-- Known approximation: the candidate is scored under the **incumbent's** γ/descendant sets. This is conservative — a key that is conditionally redundant under the incumbent but load-bearing in the candidate (complementarity) stays downweighted, so the gate may under-accept synergistic moves, but it never inflates a bad one. The `gate_d20` run has both LOO and descendant exclusion OFF, so there the probe objective is exactly the training objective. A per-arm recomputed-γ probe variant to measure this discrepancy is a Phase-4 diagnostic option.
+Descendant exclusion and the LOO mask were removed. `_step` no longer stashes
+`_last_probe_pair_mask`; probes and virtual passes evaluate the plain per-pair
+rows with BKD off. The earlier LOO/descendant-mask discussion is superseded by
+this cleanup.
 
 #### Status
 

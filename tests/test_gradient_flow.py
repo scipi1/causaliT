@@ -18,13 +18,13 @@ N, B, E = 5, 4, 8
 
 
 # ----------------------------------------------------------------- schema
-def test_default_detaches_exclusion_only():
+def test_default_has_no_model_cuts():
     cfg = gflow.resolve_training({})
     assert cfg.fixed == frozenset() and cfg.path_combine == "off"
-    assert cfg.model_cuts() == {("order_scores", "exclusion"), ("struct_gate", "exclusion")}
+    assert cfg.detach == {} and cfg.model_cuts() == frozenset()
 
 
-def test_explicit_empty_detach_attaches_everything():
+def test_explicit_empty_detach_is_valid():
     cfg = gflow.resolve_training({"gradient_flow": {"detach": {}}})
     assert cfg.model_cuts() == frozenset()
 
@@ -44,11 +44,11 @@ def test_all_expands_to_every_consumer():
 def test_phase_block_replaces_not_merges():
     base = gflow.resolve_training({"gradient_flow": {
         "fixed": ["key_projection"],
-        "detach": {"order_scores": ["order_loss.weight", "exclusion"]},
+        "detach": {"order_scores": ["order_loss.weight"]},
         "path_combine": "off"}})
     ph = gflow.resolve_phase(base, "structure", {"gradient_flow": {
-        "detach": {"struct_gate": ["exclusion"]}, "path_combine": "and"}})
-    assert ph.detach == {"struct_gate": frozenset({"exclusion"})}   # order_scores gone
+        "detach": {"struct_gate": ["l0"]}, "path_combine": "and"}})
+    assert ph.detach == {"struct_gate": frozenset({"l0"})}   # order_scores gone
     assert ph.path_combine == "and" and ph.fixed == base.fixed      # fixed is global
     keep = gflow.resolve_phase(base, "structure", {"gradient_flow": {"path_combine": "and"}})
     assert keep.detach == base.detach                               # missing key -> base
@@ -59,7 +59,7 @@ def test_phase_block_replaces_not_merges():
     ({"detach": {"bogus": ["l0"]}}, "unknown group"),
     ({"detach": {"order_scores": ["bogus"]}}, "unknown computation"),
     ({"detach": {"order_scores": ["l0"]}}, "does not consume"),
-    ({"detach": {"query_embed": ["exclusion"]}}, "only accepts 'all'"),
+    ({"detach": {"query_embed": ["l0"]}}, "only accepts 'all'"),
     ({"detach": {"struct_gate": ["all", "l0"]}}, "cannot be combined"),
     ({"fixed": ["nope"]}, "unknown group"),
     ({"path_combine": "or"}, "path_combine"),
@@ -92,8 +92,8 @@ def test_phase_block_errors(phase, block, match):
     ({"training": {"order_path_surgery": "and"}}, "path_combine"),
     ({"training": {"freeze_structural_params": False}}, "fixed: \\[structural\\]"),
     ({"training": {"freeze_reconstruction_params": False}}, "fixed: \\[reconstruction\\]"),
-    ({"experiment": {"order_detach_exclusion": True}}, "gradient_flow.detach"),
-    ({"model": {"kwargs": {"order_detach_exclusion": True}}}, "gradient_flow.detach"),
+    ({"experiment": {"order_detach_exclusion": True}}, "descendant exclusion was removed"),
+    ({"model": {"kwargs": {"order_detach_exclusion": True}}}, "descendant exclusion was removed"),
     ({"model": {"kwargs": {"freeze_query_projection": True}}}, "query_projection"),
     ({"model": {"kwargs": {"freeze_key_projection": True}}}, "key_projection"),
     ({"adaptive_training": {"joint": {"train_struct_gate": False}}}, "struct_gate: all"),
@@ -155,19 +155,6 @@ def test_order_loss_weight_cut_only_hits_last_M():
     assert _grads(m, out2.square().sum())[0].abs().sum() > 0  # residual path live
 
 
-def test_exclusion_cut():
-    m = _block()
-    m.set_detach_plan(set())
-    _forward(m)
-    assert m.exclusion_attached
-    gs, gg = _grads(m, m.soft_descendant_scores().sum())
-    assert gs.abs().sum() > 0 and gg.abs().sum() > 0
-    m.set_detach_plan({("order_scores", "exclusion"), ("struct_gate", "exclusion")})
-    _forward(m)
-    assert not m.exclusion_attached
-    assert not m.soft_descendant_scores().requires_grad
-
-
 def test_l0_cut():
     m = _block()
     _, _, aux = _forward(m)
@@ -210,8 +197,8 @@ def test_structural_forward_cut_reaches_every_loss_path(aggregate, mode):
     minibatch-aggregated and the unrolled gradient alike."""
     gates = {}
     for cut in (False, True):
-        flow = {"detach": {"struct_gate": ["structural_forward", "exclusion"]}
-                if cut else {"struct_gate": ["exclusion"]}}
+        flow = ({"detach": {"struct_gate": ["structural_forward"]}}
+                if cut else {"detach": {}})
         m, batch = _forecaster(aggregate, flow)
         m.set_structural_grad(mode)
         if aggregate:
@@ -237,7 +224,7 @@ def test_structural_forward_cut_reaches_every_loss_path(aggregate, mode):
 # --------------------------------------------------------- forecaster rules
 def test_path_combine_needs_both_order_paths():
     with pytest.raises(ValueError, match="path_combine: and"):
-        _forecaster(False, {"detach": {"order_scores": ["order_loss.weight", "exclusion"]},
+        _forecaster(False, {"detach": {"order_scores": ["order_loss.weight"]},
                             "path_combine": "and"})
 
 
@@ -260,19 +247,19 @@ def test_fixed_groups_leave_routing_and_requires_grad():
 # -------------------------------------------------------- reachability
 def test_reachability_names_every_dead_source():
     cfg = gflow.resolve_training({"gradient_flow": {"detach": {
-        "order_scores": ["structural_forward", "exclusion"],
-        "struct_gate": ["structural_forward", "exclusion"]}}})
+        "struct_gate": ["structural_forward"]}}})
     ctx = gflow.LossContext(order_loss_on=True, l0_active=False)
     with pytest.raises(ValueError) as err:
-        gflow.check_reachability(cfg, ctx, "structure", ["order_scores", "struct_gate"])
+        gflow.check_reachability(cfg, ctx, "structure", ["struct_gate"])
     msg = str(err.value)
     assert "'struct_gate'" in msg and "inactive (lambda_l0 = 0)" in msg
+    assert "structural_forward" in msg
     assert "order_loss.pair_weights" in msg
 
 
 def test_reachability_passes_with_one_live_source():
     cfg = gflow.resolve_training({"gradient_flow": {"detach": {
-        "struct_gate": ["structural_forward", "exclusion"]}}})
+        "struct_gate": ["structural_forward"]}}})
     gflow.check_reachability(cfg, gflow.LossContext(l0_active=True), "structure",
                              ["struct_gate"])
     excluded = gflow.resolve_training({"gradient_flow": {"detach": {"struct_gate": "all"}}})

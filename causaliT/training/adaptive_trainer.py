@@ -116,12 +116,12 @@ Gradient flow per phase (``causaliT.training.core.gradient_flow``): the
 both paths with the AND combination when G_S starts training::
 
     training:
-      gradient_flow: {detach: {order_scores: [order_loss.weight, exclusion]}}
+      gradient_flow: {detach: {order_scores: [order_loss.weight]}}
     joint:
-      gradient_flow: {detach: {order_scores: [order_loss.weight, exclusion],
+      gradient_flow: {detach: {order_scores: [order_loss.weight],
                                struct_gate: all}}
     structure:
-      gradient_flow: {detach: {order_scores: [exclusion]}, path_combine: and}
+      gradient_flow: {path_combine: and}
 
 Every configured phase is validated at startup (hard error when a trainable
 group receives no gradient).
@@ -424,6 +424,26 @@ class PhaseController(Callback):
             if isinstance(_blk, dict) and "gradient_flow" in _blk:
                 gflow.resolve_phase(_gf_base, _ph, _blk)
 
+        # Descendant-HSIC curricula were removed with the closure machinery.
+        _removed_desc = sorted(
+            f"adaptive_training.{_ph}.{key}"
+            for _ph, _blk in _ad.items() if isinstance(_blk, dict)
+            for key in _blk
+            if key == "hsic_exclude_descendants" or key.startswith("hsic_descendant_")
+        )
+        if _removed_desc:
+            raise ValueError(
+                f"Descendant HSIC options were removed; drop {_removed_desc}."
+            )
+        _null_cfg = _to_plain_container(
+            (_ad.get("structure", {}) or {}).get("null_estimation", {})
+        ) or {}
+        if "mask_consistent" in _null_cfg:
+            raise ValueError(
+                "adaptive_training.structure.null_estimation.mask_consistent "
+                "was removed with descendant exclusion."
+            )
+
         ad = _to_plain_container(config.get("adaptive_training", {})) or {}
         self.adaptive_cfg: Dict[str, Any] = ad
 
@@ -596,11 +616,6 @@ class PhaseController(Callback):
             null_cfg.get("distribution", "gaussian")
         )
         self.null_est_seed: int = int(null_cfg.get("seed", 20240817))
-        # Mask-consistent diagnostic: also log the permutation null through
-        # the CURRENT descendant mask (hsic/null_mean_masked).
-        self.null_est_mask_consistent: bool = bool(
-            null_cfg.get("mask_consistent", False)
-        )
 
         # HSIC-progress gates ("regularizers trim after HSIC ranks"): an armed
         # regularizer is applied only while the structural signal
@@ -1145,9 +1160,8 @@ class PhaseController(Callback):
         Inheritance:
           * final_reconstruct: reconstruct block + final block (always);
           * warmup: reconstruct block + warmup block when ``warmup_inherits``
-            (descendant / bandwidth / dir_bias knobs), the warmup block
-            alone otherwise (BKD and dense-gate curricula, which are designed
-            per warmup);
+            (bandwidth / dir_bias knobs), the warmup block alone otherwise
+            (BKD and dense-gate curricula, which are designed per warmup);
           * structure / joint / reconstruct: their own block.
         """
         if phase == "warmup":
@@ -1393,30 +1407,6 @@ class PhaseController(Callback):
             elif hasattr(pl_module, key):
                 setattr(pl_module, key, fval)
 
-    # Descendant-excluding HSIC knobs that may be overridden PER PHASE.
-    # See causaliT.utils.descendant_mask and
-    # AttentionSelectorForecaster._build_hsic_descendant_mask.
-    #
-    # Why per phase: the mask is derived from the adjacency that the masked HSIC
-    # is itself training, so it carries a self-confirmation risk - turning it on
-    # while the graph is still ~random can delete exactly the parent signal we
-    # are looking for and lock in a wrong orientation.  The adaptive schedule
-    # gives a much better curriculum handle than a raw epoch count: leave it OFF
-    # for the first structure phase(s) and switch it ON once the predictor and
-    # adjacency have co-adapted.  Only keys actually PRESENT in the phase block
-    # are touched, so omitting them keeps the ``training:``-level value.
-    _DESCENDANT_MASK_KEYS = (
-        "hsic_exclude_descendants",
-        "hsic_descendant_threshold",
-        "hsic_descendant_hops",
-        "hsic_descendant_exclude_self",
-        "hsic_descendant_weight",
-        "hsic_descendant_warmup_epochs",
-        "hsic_descendant_min_kept_frac",
-        "hsic_descendant_ema",
-        "hsic_descendant_confident_score",
-    )
-
     def _gated_struct_cfg(self, pl_module: pl.LightningModule) -> Dict[str, Any]:
         """Structure-phase loss weights with the HSIC-progress gates applied.
 
@@ -1459,59 +1449,12 @@ class PhaseController(Callback):
                 )
         return cfg
 
-    def _apply_descendant_mask_cfg(
-        self, pl_module: pl.LightningModule, phase_cfg: Dict[str, Any]
-    ) -> None:
-        """Apply per-phase descendant-HSIC overrides (no-op when unspecified).
-
-        ``hsic_descendant_hops`` is intentionally allowed to be ``None`` (=full
-        transitive closure), so it is cast separately from the numeric keys.
-
-        The ``hsic_descendant_warmup_epochs`` value set here is interpreted
-        relative to the anchor installed by
-        :meth:`_apply_descendant_warmup_anchor` - see that method for why a raw
-        global-epoch threshold is meaningless under the adaptive schedule.
-        """
-        if not any(k in phase_cfg for k in self._DESCENDANT_MASK_KEYS):
-            return
-        if not hasattr(pl_module, "hsic_exclude_descendants"):
-            logger.warning(
-                "[adaptive] descendant-HSIC keys present in the phase config but "
-                "the forecaster (%s) does not support them - ignoring.",
-                type(pl_module).__name__,
-            )
-            return
-
-        applied: Dict[str, Any] = {}
-        for key in self._DESCENDANT_MASK_KEYS:
-            if key not in phase_cfg:
-                continue
-            raw = phase_cfg[key]
-            if key == "hsic_descendant_hops":
-                val: Any = None if raw is None else int(raw)
-            elif key == "hsic_descendant_confident_score":
-                val = None if raw is None else float(raw)
-            elif key in ("hsic_exclude_descendants", "hsic_descendant_exclude_self"):
-                val = bool(raw)
-            else:
-                val = float(raw)
-            setattr(pl_module, key, val)
-            applied[key] = val
-
-        # Changing the mask invalidates any smoothed adjacency accumulated under
-        # the previous phase's settings, so drop the EMA state at the switch.
-        if hasattr(pl_module, "_descendant_ema_score"):
-            setattr(pl_module, "_descendant_ema_score", None)
-
-        logger.info("[adaptive] descendant-HSIC overrides applied: %s", applied)
-
     def _apply_hsic_bw_cfg(
         self, pl_module: pl.LightningModule, phase_cfg: Dict[str, Any]
     ) -> None:
         """Per-phase HSIC bandwidth freeze (``hsic_freeze_bandwidth: true``).
 
-        Mirrors :meth:`_apply_descendant_mask_cfg`.  When a phase block enables it
-        (typically ``structure``), the forecaster lazily latches the
+        When a phase block enables it (typically ``structure``), the forecaster lazily latches the
         per-variable median-heuristic bandwidths on the phase's first train
         batch and runs the whole phase with them fixed (restores the
         residual-magnitude channel of the HSIC gradient and makes the HSIC
@@ -1534,49 +1477,6 @@ class PhaseController(Callback):
             pl_module.restore_hsic_bandwidth()
             logger.info("[adaptive] HSIC bandwidth freeze disabled; previous "
                         "(adaptive) bandwidth setting restored.")
-
-    def _apply_descendant_warmup_anchor(
-        self, trainer: pl.Trainer, pl_module: pl.LightningModule
-    ) -> None:
-        """Charge the descendant-mask warmup to the FIRST structure phase only.
-
-        The forecaster counts ``hsic_descendant_warmup_epochs`` from
-        ``_descendant_warmup_anchor`` (default 0 = start of the run).  Under the
-        adaptive schedule everything runs in ONE ``fit()``, so ``current_epoch``
-        is global and a raw threshold is the wrong quantity twice over:
-
-        * it is typically ALREADY EXPIRED when structure first starts - with a
-          reconstruct warmup of 100-200 epochs, a 50-epoch guard has long
-          elapsed, so the mask goes live on the very first structural step, on a
-          still-random adjacency.  That is exactly the self-confirmation risk the
-          warmup exists to prevent;
-        * and being a one-shot global comparison, it can never re-arm, so it
-          cannot express "delay within each phase" either.
-
-        Anchoring it to the first epoch of the FIRST structure phase makes the
-        warmup count the epochs that actually TRAIN the structure.  Later
-        structure phases set the anchor to ``None`` ("already served"), so the
-        delay is paid once instead of being re-paid every cycle - the adjacency
-        is no longer random by then, which is what the guard protects against.
-        """
-        if not hasattr(pl_module, "_descendant_warmup_anchor"):
-            return
-
-        if self._struct_phase_count <= 1:
-            anchor: Optional[int] = int(trainer.current_epoch)
-            warmup = int(getattr(pl_module, "hsic_descendant_warmup_epochs", 0) or 0)
-            if warmup > 0:
-                logger.info(
-                    "[adaptive] descendant-HSIC warmup anchored to the FIRST "
-                    "structure phase: %d epoch(s) from global_epoch=%d "
-                    "(masking becomes active at global_epoch=%d).",
-                    warmup, anchor, anchor + warmup,
-                )
-        else:
-            # Warmup already served in the first structure phase.
-            anchor = None
-
-        setattr(pl_module, "_descendant_warmup_anchor", anchor)
 
     @staticmethod
     def _apply_fanin_phase(pl_module: pl.LightningModule, phase: str) -> None:
@@ -1934,8 +1834,8 @@ class PhaseController(Callback):
         # weights of the previous one.
         self._apply_phase_lambdas(trainer, pl_module, phase)
 
-        # Descendant-HSIC / bandwidth overrides (honoured in every
-        # phase; warmup and final inherit the reconstruct block).
+        # Bandwidth overrides (honoured in every phase; warmup and final
+        # inherit the reconstruct block).
         phase_cfg = self._phase_cfg(phase)
         train_struct = phase in self._STRUCT_TRAIN_PHASES
         if train_struct and not resume:
@@ -1951,12 +1851,7 @@ class PhaseController(Callback):
                             trainer.current_epoch)
             if phase == "structure":
                 self._struct_phase_count += 1
-        self._apply_descendant_mask_cfg(pl_module, phase_cfg)
         self._apply_hsic_bw_cfg(pl_module, phase_cfg)
-        if train_struct:
-            # Anchor AFTER the overrides so the warmup value logged/compared
-            # is the one this phase will actually use.
-            self._apply_descendant_warmup_anchor(trainer, pl_module)
 
         # Per-phase BKD curriculum (reconstruct: heavy annealed dropout;
         # structure: off).  No-op unless a phase block sets batch_key_dropout.
@@ -2073,7 +1968,6 @@ class PhaseController(Callback):
                     num_samples=self.null_est_num_samples,
                     distribution=self.null_est_distribution,
                     seed=self.null_est_seed,
-                    mask_consistent=self.null_est_mask_consistent,
                 )
 
     @staticmethod
@@ -2166,7 +2060,7 @@ class PhaseController(Callback):
             order_loss_on=bool(getattr(aa, "on", False)),
             l0_active=l0 > 0.0,
             gate_on=getattr(oa, "struct_gate_logits", None) is not None,
-            exclusion_consumed=bool(getattr(pl_module, "hsic_exclude_descendants", False)))
+        )
 
     def _validate_gradient_flow(self, pl_module, struct_params, recon_params) -> None:
         """Startup validation of every structure-training phase of the

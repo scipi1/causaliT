@@ -1154,9 +1154,8 @@ class FaninPriorSchedule:
     Why a structure clock and not ``current_epoch``?  Under adaptive training
     everything runs in a single ``fit()``, so the global epoch is consumed by
     the (long) reconstruct phases and a raw window expires before the structure
-    has moved at all - the same lesson that produced
-    ``_descendant_warmup_anchor``.  ``query_norm_log_scale`` is routed as a
-    STRUCTURAL parameter, so structural time is the correct clock: the counter
+    has moved at all.  ``query_norm_log_scale`` is routed as a STRUCTURAL
+    parameter, so structural time is the correct clock: the counter
     only advances while ``in_structure_phase`` is True (the adaptive trainer
     flips it; the plain trainers leave it True forever, which reproduces the
     global-epoch behaviour exactly).

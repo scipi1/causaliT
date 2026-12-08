@@ -9,7 +9,6 @@ from causaliT.core.modules.order_factorized_attention import (
     log_sinkhorn,
 )
 from causaliT.training.core.gradient_routing import _is_structural_param
-from causaliT.utils.descendant_mask import build_hsic_pair_mask
 
 
 N, E, B = 3, 4, 5
@@ -127,7 +126,7 @@ def test_gradients_relaxed_vs_hard():
     assert m2.order_scores.grad is None or m2.order_scores.grad.abs().sum() == 0
 
 
-def test_threshold_changes_exclusion_graph():
+def test_threshold_changes_hard_graph():
     q, k, v = _qk()
     graphs = []
     for thr in (0.01, 0.99):
@@ -180,7 +179,7 @@ def test_straight_through_order(existence):
         out, _, _ = m(q, k, v)
         if m.last_applied_A.abs().sum() > 0:
             break
-    # Forward support = the step's hard DAG (exclusion graph uses M_hard).
+    # Forward support = the step's hard DAG.
     A = m.last_applied_A[0].transpose(0, 1)
     assert _is_dag(A > 0)
     if existence == "full":
@@ -194,34 +193,6 @@ def test_straight_through_order(existence):
         o1, _, _ = m(q, k, v)
         o2, _, _ = ref(q, k, v)
     assert torch.allclose(o1, o2)
-
-
-def test_collider_exclusion_sources_fully_excluded():
-    # Hard DAG s1 -> c <- s2 with nodes (s1, s2, c) = (0, 1, 2), child <- parent.
-    score = torch.zeros(N, N)
-    score[2, 0] = 1.0
-    score[2, 1] = 1.0
-    mask, kept, cyclic = build_hsic_pair_mask(score, s_seq_len=0, homogeneous_nodes=True)
-    assert not cyclic
-    # s1 row: tested against s2 only (c is a descendant, self excluded).
-    assert mask[0].tolist() == [0.0, 1.0, 0.0]
-    assert mask[1].tolist() == [1.0, 0.0, 0.0]
-    # c row: tested against both parents.
-    assert mask[2].tolist() == [1.0, 1.0, 0.0]
-
-
-def test_attached_soft_mask_has_gradient_detached_does_not():
-    q, k, v = _qk()
-    m = _module()
-    m.set_detach_plan(set())                     # exclusion attached
-    m.train()
-    m.resample(torch.Generator().manual_seed(0))
-    m(q, k, v)
-    desc = m.soft_descendant_scores()
-    assert desc.requires_grad
-    (1.0 - desc).sum().backward()
-    assert m.order_scores.grad.abs().sum() > 0
-    assert not m.score_tensor_for_sparsity.requires_grad
 
 
 def test_sample_graphs_are_dags_and_seeded():

@@ -681,7 +681,6 @@ class AttentionSelectorLayer(nn.Module):
         order_sinkhorn_iters: int = 20,
         order_r_init: str = "flat",
         order_existence_threshold: float = 0.5,
-        order_exclusion_tnorm: str = "min",
         # Selector options; injected by the forecaster from
         # adaptive_training.{recon,structure}.{gate_opt,combine}.
         recon_gate_opt: str = "gated",
@@ -713,7 +712,6 @@ class AttentionSelectorLayer(nn.Module):
             order_sinkhorn_iters=order_sinkhorn_iters,
             order_r_init=order_r_init,
             order_existence_threshold=order_existence_threshold,
-            order_exclusion_tnorm=order_exclusion_tnorm,
             recon_gate_opt=recon_gate_opt,
             struct_gate_opt=struct_gate_opt,
             struct_att_selector_init_logit=struct_att_selector_init_logit,

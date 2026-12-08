@@ -177,8 +177,8 @@ def test_aggregation_surgery_rejects_joint_test(detach):
     """Joint test + surgery stays rejected (surgery needs a live mask,
     aggregated joint needs a detached one)."""
     from test_order_factorized_modes import _dual_forecaster
-    detach_map = ({"order_scores": ["order_loss.weight", "exclusion"]} if detach
-                  else {"order_scores": ["exclusion"]})
+    detach_map = ({"order_scores": ["order_loss.weight"]} if detach
+                  else {})
     with pytest.raises(ValueError):
         _dual_forecaster(anti_adjacency_nd="hard", anti_adjacency_test="joint",
                          hsic_cross_fit=True, aggregate_minibatches=True,

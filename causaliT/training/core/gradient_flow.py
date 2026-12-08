@@ -17,7 +17,7 @@ Schema::
     training:
       gradient_flow:
         fixed: [query_projection]
-        detach: {order_scores: [exclusion]}
+        detach: {order_scores: [order_loss.weight]}
         path_combine: off
     adaptive_training:
       <joint | structure>:
@@ -41,7 +41,6 @@ Computations (where an intermediate is consumed)::
                         the residuals = the RESIDUAL path of the order loss
                         (the unrolled DARTS passes inherit it)
     order_loss.weight   order mask M used directly in the order loss (WEIGHT path)
-    exclusion           attached descendant exclusion (soft closure of pi * M)
     l0                  pi_S in the L0 penalty
     all                 the whole phase (group left out of the phase)
 
@@ -82,22 +81,19 @@ GROUP_PATTERNS: Dict[str, Tuple[str, ...]] = {
 ROUTING_GROUPS = ("structural", "reconstruction")
 GROUPS = tuple(GROUP_PATTERNS) + ROUTING_GROUPS
 
-COMPUTATIONS = ("structural_forward", "order_loss.weight", "exclusion", "l0")
+COMPUTATIONS = ("structural_forward", "order_loss.weight", "l0")
 ALL = "all"
 
 #: Computations that consume each group (others are meaningless for it).
 CUTTABLE: Dict[str, Tuple[str, ...]] = {
-    "order_scores": ("structural_forward", "order_loss.weight", "exclusion"),
-    "struct_gate": ("structural_forward", "exclusion", "l0"),
+    "order_scores": ("structural_forward", "order_loss.weight"),
+    "struct_gate": ("structural_forward", "l0"),
 }
 
 PATH_COMBINE = ("off", "protect_weight", "and")
 
-#: Default detach map: descendant exclusion detached (historical default).
-DEFAULT_DETACH: Dict[str, FrozenSet[str]] = {
-    "order_scores": frozenset({"exclusion"}),
-    "struct_gate": frozenset({"exclusion"}),
-}
+#: No computations are detached by default.
+DEFAULT_DETACH: Dict[str, FrozenSet[str]] = {}
 
 #: Phases that may carry a gradient_flow block (the structure-training ones).
 STRUCT_PHASES = ("joint", "structure")
@@ -120,8 +116,7 @@ LEGACY_PHASE_KEYS = {
 }
 LEGACY_MODEL_KEYS = {
     "order_detach_exclusion":
-        "training.gradient_flow.detach (default detaches the exclusion of "
-        "order_scores and struct_gate; omit those entries to attach it)",
+        "nothing (descendant exclusion was removed; drop this key)",
     "freeze_query_projection": "training.gradient_flow.fixed: [query_projection]",
     "freeze_key_projection": "training.gradient_flow.fixed: [key_projection]",
 }
@@ -361,7 +356,6 @@ class LossContext:
     order_loss_on: bool = True
     l0_active: bool = False            # lambda_l0 > 0 in this phase
     gate_on: bool = True               # a G_S parameter exists
-    exclusion_consumed: bool = False   # the attached exclusion enters a loss
 
 
 def live_sources(cfg: GradientFlowConfig, ctx: LossContext, group: str) -> Dict[str, str]:
@@ -374,8 +368,6 @@ def live_sources(cfg: GradientFlowConfig, ctx: LossContext, group: str) -> Dict[
             out[comp] = "inactive (order_loss disabled)"
         elif comp == "l0" and not ctx.l0_active:
             out[comp] = "inactive (lambda_l0 = 0)"
-        elif comp == "exclusion" and not ctx.exclusion_consumed:
-            out[comp] = "inactive (exclusion not consumed by a loss)"
         else:
             out[comp] = "live"
     if group == "struct_gate":

@@ -93,7 +93,7 @@ def _forward_pred(model, S, X):
 
 
 def _target_residuals_source(model, S, X, pred):
-    """(combined_source, residuals) exactly as _step's HSIC term builds them."""
+    """(source_values, residuals) exactly as _step's HSIC term builds them."""
     x_val = X[:, :, model.val_idx]
     if model.homogeneous_nodes:
         x_val = torch.cat([S[:, :, model.val_idx], x_val], dim=1)
@@ -127,10 +127,10 @@ def mse_rows_eval(model, S, X) -> torch.Tensor:
 
 
 def hsic_rows_eval(model, S, X, sigma, adaptive_bandwidth,
-                   pair_mask=None) -> torch.Tensor:
+                   pair_weights=None) -> torch.Tensor:
     """Per-row (per-node) HSIC in eval mode with explicit bandwidths.
 
-    ``pair_mask``: optional detached (n_targets, n_sources) structural pair
+    ``pair_weights``: optional detached (n_targets, n_sources) structural pair
     weights (descendant mask, no BKD) shared by both probe arms.
     """
     model.eval()
@@ -145,8 +145,8 @@ def hsic_rows_eval(model, S, X, sigma, adaptive_bandwidth,
             nhsic_epsilon=model.nhsic_epsilon,
             source_kernel=model.hsic_kernel_source,
             bandwidth_multipliers=getattr(model, "hsic_bandwidth_multipliers", None),
-            pair_mask=pair_mask, return_matrix=True)
-    return hsic_row_means(mat, pair_mask=pair_mask)
+            pair_weights=pair_weights, return_matrix=True)
+    return hsic_row_means(mat, pair_weights=pair_weights)
 
 
 
@@ -286,7 +286,7 @@ def paired_refit_probe(
     inner_weight_decay: Optional[float] = None,
     accept_margin: float = 0.0,
     seed: int = 0,
-    pair_mask: Optional[torch.Tensor] = None,
+    pair_weights: Optional[torch.Tensor] = None,
 ) -> ProbeResult:
     """Paired bilevel acceptance test for candidate query writes.
 
@@ -302,7 +302,7 @@ def paired_refit_probe(
                           config (None = inherit from the training config).
         accept_margin:    delta threshold; accept iff cand < inc - margin.
         seed:             torch seed for the (paired) refit of each arm.
-        pair_mask:        optional detached structural pair weights
+        pair_weights:        optional detached structural pair weights
                           (descendant mask, NO BKD factor) stashed by the
                           forecaster's ``_step``; shared by both arms so the
                           acceptance test measures the training objective.
@@ -330,7 +330,7 @@ def paired_refit_probe(
         _refit(work, recon_cfg, k_inner, refit_batches, seed)
         rows[arm] = hsic_rows_eval(work, *eval_batch, sigma=bw,
                                    adaptive_bandwidth=False,
-                                   pair_mask=pair_mask)
+                                   pair_weights=pair_weights)
         mses[arm] = mse_rows_eval(work, *eval_batch)
         del work
 

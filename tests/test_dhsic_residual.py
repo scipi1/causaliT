@@ -316,13 +316,13 @@ class TestForecasterIntegration:
              0.5 * e0 + 0.1 * torch.randn(n, generator=g)],
             dim=1,
         )
-        combined_source = residuals  # unused in dhsic mode
+        source_values = residuals  # unused in dhsic mode
         reps = fc._hsic_permutation_replicates(
-            combined_source=combined_source,
+            source_values=source_values,
             residuals=residuals,
             attention_weights=None,
             bkd_keep_mask=None,
-            hsic_pair_mask=None,
+            hsic_pair_weights=None,
             n_perms=20,
             generator=torch.Generator().manual_seed(11),
         )

@@ -1,6 +1,9 @@
 # Order-Factorized Causal Attention
 
 Status: design proposal, not an implemented or validated method.
+Historical note: the descendant-closure exclusion discussed below has since
+been removed. The order mask now selects earlier/non-descendant tests directly;
+`causaliT/utils/descendant_mask.py` no longer exists.
 Companions: `docs/MAIN.md` (P1/P2), `docs/PAPER_TEMPLATE.md`, and
 `docs/documentation/ATTENTION_TEMPERATURES.md`. 
 Anti-adjacency (causal / anti-causal log-ratio) structural loss:

@@ -50,7 +50,7 @@ class TestHsicRowMeans:
         w = torch.zeros(3, 4)
         w[:, 0] = 1.0
         w[:, 3] = 2.0
-        rows = hsic_row_means(mat, pair_mask=w)
+        rows = hsic_row_means(mat, pair_weights=w)
         expected = (mat[:, 0] * 1.0 + mat[:, 3] * 2.0) / 3.0
         assert torch.allclose(rows, expected)
 
@@ -58,17 +58,17 @@ class TestHsicRowMeans:
         mat = torch.rand(2, 3)
         w = torch.ones(2, 3)
         w[0] = 0.0
-        rows = hsic_row_means(mat, pair_mask=w)
+        rows = hsic_row_means(mat, pair_weights=w)
         assert torch.isnan(rows[0])
         assert torch.isclose(rows[1], mat[1].mean())
 
     def test_shape_mismatch_raises(self):
         mat = torch.rand(2, 3)
         try:
-            hsic_row_means(mat, pair_mask=torch.ones(2, 2))
+            hsic_row_means(mat, pair_weights=torch.ones(2, 2))
         except ValueError:
             return
-        raise AssertionError("expected ValueError on pair_mask shape mismatch")
+        raise AssertionError("expected ValueError on pair_weights shape mismatch")
 
 
 class TestReturnMatrix:
@@ -95,8 +95,8 @@ class TestReturnMatrix:
         s, res = _data()
         w = torch.rand(3, 4)
         w[0, 0] = 0.0  # excluded pair
-        scalar, mat = hsic_cross_per_pair(s, res, pair_mask=w, return_matrix=True)
-        rows = hsic_row_means(mat, pair_mask=w)
+        scalar, mat = hsic_cross_per_pair(s, res, pair_weights=w, return_matrix=True)
+        rows = hsic_row_means(mat, pair_weights=w)
         # Row 0 has a skipped pair -> NaN at [0, 0] in mat.
         assert torch.isnan(mat[0, 0])
         assert not torch.isnan(rows).any()
@@ -111,7 +111,7 @@ class TestReturnMatrix:
     def test_all_masked_returns_zero_and_matrix(self):
         s, res = _data()
         w = torch.zeros(3, 4)
-        scalar, mat = hsic_cross_per_pair(s, res, pair_mask=w, return_matrix=True)
+        scalar, mat = hsic_cross_per_pair(s, res, pair_weights=w, return_matrix=True)
         assert float(scalar) == 0.0
         assert torch.isnan(mat).all()
-        assert torch.isnan(hsic_row_means(mat, pair_mask=w)).all()
+        assert torch.isnan(hsic_row_means(mat, pair_weights=w)).all()

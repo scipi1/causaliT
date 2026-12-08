@@ -534,7 +534,7 @@ def hsic_pair_matrix(
     source_kernel: str = "rbf",
     bandwidth_multipliers: Optional[Sequence[float]] = None,
     exclude_diagonal: bool = False,
-    pair_mask: Optional[torch.Tensor] = None,
+    pair_weights: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     """
     Compute pairwise residual-HSIC for all target/source variable pairs.
@@ -558,12 +558,11 @@ def hsic_pair_matrix(
         exclude_diagonal: If True and the matrix is square, diagonal entries
             are set to ``NaN``. Useful for self-attention DAG summaries where
             self-loops are not valid candidate parents.
-        pair_mask: Optional ``(L_target, L_source)`` tensor.  Pairs whose mask
-            entry is exactly ``0`` are SKIPPED entirely (set to ``NaN``) instead
+        pair_weights: Optional ``(L_target, L_source)`` tensor.  Pairs whose weight
+            is exactly ``0`` are SKIPPED entirely (set to ``NaN``) instead
             of being computed, which saves the kernel work for those pairs.
-            Non-zero entries are computed normally — the *weighting* itself is
-            the caller's job (see :func:`hsic_cross_per_pair`).  Used by the
-            descendant-exclusion mask (``causaliT.utils.descendant_mask``).
+            Non-zero entries are computed normally — non-zero weights are applied by
+            :func:`hsic_cross_per_pair` (see :func:`hsic_cross_per_pair`).
 
     Returns:
         Tensor of shape ``(L_target, L_source)`` where entry ``[j, i]`` is
@@ -572,9 +571,9 @@ def hsic_pair_matrix(
     seq_len_source = source_values.shape[1]
     seq_len_target = residuals.shape[1]
 
-    if pair_mask is not None and tuple(pair_mask.shape) != (seq_len_target, seq_len_source):
+    if pair_weights is not None and tuple(pair_weights.shape) != (seq_len_target, seq_len_source):
         raise ValueError(
-            f"pair_mask shape {tuple(pair_mask.shape)} does not match the HSIC "
+            f"pair_weights shape {tuple(pair_weights.shape)} does not match the HSIC "
             f"matrix shape {(seq_len_target, seq_len_source)}."
         )
 
@@ -586,7 +585,7 @@ def hsic_pair_matrix(
             if exclude_diagonal and seq_len_source == seq_len_target and i == j:
                 vals.append(torch.tensor(float("nan"), device=source_values.device, dtype=source_values.dtype))
                 continue
-            if pair_mask is not None and float(pair_mask[j, i]) == 0.0:
+            if pair_weights is not None and float(pair_weights[j, i]) == 0.0:
                 # Fully excluded pair: skip the kernel computation entirely.
                 vals.append(torch.tensor(float("nan"), device=source_values.device, dtype=source_values.dtype))
                 continue
@@ -622,21 +621,21 @@ def hsic_pair_matrix(
 
 def hsic_row_means(
     hsic_mat: torch.Tensor,
-    pair_mask: Optional[torch.Tensor] = None,
+    pair_weights: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     """Per-target (row) mean of a HSIC pair matrix, respecting pair weights.
 
     Each row ``j`` is the node-responsible HSIC term
     ``mean_i HSIC(source_i, residual_j)`` used by the bilevel-gated commit
     machinery (docs/ideas/BILEVEL_CENTROID_COMMIT.md).  Entries that are NaN
-    (skipped pairs) are dropped; with ``pair_mask`` given the row mean is the
+    (skipped pairs) are dropped; with ``pair_weights`` given the row mean is the
     weighted mean ``sum_i(w_ji * HSIC_ji) / sum_i(w_ji)`` over valid pairs,
     matching the aggregation of :func:`hsic_cross_per_pair` per row.  Rows
     whose total weight is ~0 (fully excluded) come back as NaN.
 
     Args:
         hsic_mat:  ``(L_target, L_source)`` pair matrix (NaN = skipped pair).
-        pair_mask: Optional ``(L_target, L_source)`` non-negative weights.
+        pair_weights: Optional ``(L_target, L_source)`` non-negative weights.
 
     Returns:
         ``(L_target,)`` tensor of per-row (weighted) means, NaN for empty rows.
@@ -644,13 +643,13 @@ def hsic_row_means(
     if hsic_mat.ndim != 2:
         raise ValueError(f"hsic_mat must be 2-D, got shape {tuple(hsic_mat.shape)}")
     valid = ~torch.isnan(hsic_mat)
-    if pair_mask is not None:
-        if tuple(pair_mask.shape) != tuple(hsic_mat.shape):
+    if pair_weights is not None:
+        if tuple(pair_weights.shape) != tuple(hsic_mat.shape):
             raise ValueError(
-                f"pair_mask shape {tuple(pair_mask.shape)} does not match "
+                f"pair_weights shape {tuple(pair_weights.shape)} does not match "
                 f"hsic_mat shape {tuple(hsic_mat.shape)}."
             )
-        w = pair_mask.to(device=hsic_mat.device, dtype=hsic_mat.dtype)
+        w = pair_weights.to(device=hsic_mat.device, dtype=hsic_mat.dtype)
     else:
         w = torch.ones_like(hsic_mat)
     w_valid = torch.where(valid, w, torch.zeros_like(w))
@@ -669,7 +668,7 @@ def hsic_cross_per_pair(
     nhsic_epsilon: float = 0.01,
     source_kernel: str = "rbf",
     bandwidth_multipliers: Optional[Sequence[float]] = None,
-    pair_mask: Optional[torch.Tensor] = None,
+    pair_weights: Optional[torch.Tensor] = None,
     return_matrix: bool = False,
 ) -> torch.Tensor:
     """
@@ -692,21 +691,18 @@ def hsic_cross_per_pair(
         adaptive_bandwidth: If True, use median heuristic per variable pair
         source_kernel: "rbf" (default) or "dirac" (for discrete S variables).
             When "dirac", uses Dirac delta kernel for S and RBF for residuals.
-        pair_mask: Optional ``(seq_len_x, seq_len_s)`` per-pair WEIGHT matrix.
+        pair_weights: Optional ``(seq_len_x, seq_len_s)`` per-pair WEIGHT matrix.
             When given, the result is the weighted mean
             ``sum(w * HSIC) / sum(w)`` instead of the plain mean.  Pairs with
-            weight exactly ``0`` are skipped entirely (no kernel work).  The
-            mask must be detached by the caller — see
-            ``causaliT.utils.descendant_mask.build_hsic_pair_mask``, which
-            produces the descendant-exclusion mask.  ``None`` (default)
-            reproduces the plain unweighted mean exactly.
+            weight exactly ``0`` are skipped entirely (no kernel work).
+            ``None`` (default) reproduces the plain unweighted mean exactly.
         return_matrix: If True, return ``(scalar, hsic_mat)`` where
             ``hsic_mat`` is the ``(seq_len_x, seq_len_s)`` pair matrix (NaN for
             skipped pairs).  Used for per-row (per-node) HSIC diagnostics —
             see :func:`hsic_row_means`.
 
     Returns:
-        Mean (or ``pair_mask``-weighted mean) HSIC across all (S_i, res_j)
+        Mean (or ``pair_weights``-weighted mean) HSIC across all (S_i, res_j)
         pairs (scalar), or the ``(scalar, hsic_mat)`` tuple when
         ``return_matrix=True``.
 
@@ -728,21 +724,21 @@ def hsic_cross_per_pair(
         source_kernel=source_kernel,
         bandwidth_multipliers=bandwidth_multipliers,
         exclude_diagonal=False,
-        pair_mask=pair_mask,
+        pair_weights=pair_weights,
     )
 
     if hsic_mat.numel() == 0:
         zero = torch.tensor(0.0, device=s_values.device, dtype=s_values.dtype)
         return (zero, hsic_mat) if return_matrix else zero
 
-    if pair_mask is None:
+    if pair_weights is None:
         scalar = hsic_mat.mean()
         return (scalar, hsic_mat) if return_matrix else scalar
 
     # Weighted mean over the pairs that were actually computed.  Skipped pairs
     # (weight == 0) come back as NaN and are dropped here, so a zero weight and
     # a skipped computation agree exactly.
-    weights = pair_mask.to(device=hsic_mat.device, dtype=hsic_mat.dtype)
+    weights = pair_weights.to(device=hsic_mat.device, dtype=hsic_mat.dtype)
     valid = ~torch.isnan(hsic_mat)
     weight_sum = weights[valid].sum()
     if float(weight_sum) <= 1e-12:
@@ -1013,7 +1009,6 @@ def hsic_attention_weighted(
     source_kernel: str = "rbf",
     bandwidth_multipliers: Optional[Sequence[float]] = None,
     return_matrix: bool = False,
-    descendant_mask: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     """
     Attention-weighted HSIC for causal structure regularization.
@@ -1054,20 +1049,6 @@ def hsic_attention_weighted(
         source_kernel: "rbf" (default) or "dirac" (for discrete S in cross-attention).
             Only relevant for cross-attention (exclude_diagonal=False).
             For self-attention, X is always continuous → always uses RBF.
-        descendant_mask: Optional ``(L_target, L_source)`` DETACHED 0/1 mask,
-            ``1`` where source ``j`` is a descendant of target ``i``.  When
-            given, the aggregation becomes the HYBRID:
-
-                L_i = sum_{j not desc} H_ij + sum_{j in desc} att_ij * H_ij
-
-            i.e. non-descendant pairs enter UNWEIGHTED and only descendant pairs
-            are attention-weighted.  This removes the degenerate ``att -> 0``
-            direction by construction: under an ANM a correct fit leaves
-            ``H_ij`` at the noise floor for every non-descendant, and those
-            terms carry NO gradient w.r.t. the attention, so shrinking a true
-            parent's weight buys nothing (its ``H_ij`` is paid in full either
-            way).  Only descendant pairs -- whose dependence is irreducible and
-            whose attention SHOULD go to zero -- retain an escape.
         return_matrix: If True, also return the raw ``(L_target, L_source)`` HSIC
             pair matrix (NaN = skipped pair) so callers can log per-node rows
             via :func:`hsic_row_means`.  Diagnostics only -- the scalar is
@@ -1118,19 +1099,6 @@ def hsic_attention_weighted(
     #
     # Row-mean (not global sum) so the magnitude stays comparable across graphs
     # of different size and does not scale with the number of nodes.
-    if descendant_mask is not None:
-        # HYBRID aggregation: weight ONLY the descendant pairs.  The mask must
-        # be detached (a differentiable mask would let the model relabel a pair
-        # to delete its own penalty), and the ``1.0`` on non-descendant pairs is
-        # a constant, so those terms contribute no gradient to the attention.
-        m = descendant_mask.to(device=weights.device, dtype=weights.dtype).detach()
-        if m.shape != hsic_mat.shape:
-            raise ValueError(
-                f"descendant_mask shape {tuple(m.shape)} does not match "
-                f"HSIC matrix shape {tuple(hsic_mat.shape)}"
-            )
-        weights = m * weights + (1.0 - m) * torch.ones_like(weights)
-
     w = torch.where(valid, weights, torch.zeros_like(weights))
     h = torch.where(valid, hsic_mat, torch.zeros_like(hsic_mat))
     out = (w * h).sum(dim=1).mean()
@@ -1506,15 +1474,15 @@ def hsic_attention_softmax(
     # softmax (-inf logit) so it never competes for mass.
     effective_source_kernel = source_kernel if not self_edge else "rbf"
     # Split mode (rectangular, diagonal_offset=S_seq_len): exclude the
-    # self-edge via a zero pair_mask, which skips the kernel work entirely.
-    pair_mask = None
+    # self-edge via a zero pair_weights, which skips the kernel work entirely.
+    pair_weights = None
     if not square and diagonal_offset > 0:
         n_tgt, n_src = residuals.shape[1], source_values.shape[1]
-        pair_mask = torch.ones(n_tgt, n_src, device=source_values.device)
+        pair_weights = torch.ones(n_tgt, n_src, device=source_values.device)
         rows = torch.arange(n_tgt, device=source_values.device)
         cols = rows + diagonal_offset
         keep = cols < n_src
-        pair_mask[rows[keep], cols[keep]] = 0.0
+        pair_weights[rows[keep], cols[keep]] = 0.0
     hsic_mat = hsic_pair_matrix(
         source_values=source_values,
         residuals=residuals,
@@ -1525,7 +1493,7 @@ def hsic_attention_softmax(
         source_kernel=effective_source_kernel,
         bandwidth_multipliers=bandwidth_multipliers,
         exclude_diagonal=square,
-        pair_mask=pair_mask,
+        pair_weights=pair_weights,
     )
 
     valid = ~torch.isnan(hsic_mat)

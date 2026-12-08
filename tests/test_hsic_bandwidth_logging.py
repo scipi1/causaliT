@@ -44,7 +44,7 @@ def test_fixed_and_masked_pairs_emit_nothing():
     callback = Mock()
     with observe_residual_bandwidths(callback):
         hsic_pair_matrix(x, r)
-        hsic_pair_matrix(x, r, adaptive_bandwidth=True, pair_mask=torch.zeros(2, 2))
+        hsic_pair_matrix(x, r, adaptive_bandwidth=True, pair_weights=torch.zeros(2, 2))
     callback.assert_not_called()
 
 

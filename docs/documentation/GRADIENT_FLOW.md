@@ -1,12 +1,12 @@
-# Gradient flow (`training.gradient_flow`)
+﻿# Gradient flow (`training.gradient_flow`)
 
 One config block decides which parameter groups train and which computations
 send them gradient. Every cut is applied at ONE place, inside the model
 forward, before any loss function runs.
 
-Code: `causaliT/training/core/gradient_flow.py` (schema, checks),
+Code: `causaliT/training/core/gradient_flow.py` (schema and checks),
 `OrderFactorizedSelfAttention._cut` (cut point),
-`AttentionSelectorForecaster.set_gradient_flow` (install),
+`AttentionSelectorForecaster.set_gradient_flow` (install), and
 `PhaseController._apply_gradient_flow` (per phase).
 Tests: `tests/test_gradient_flow.py`.
 
@@ -16,12 +16,15 @@ The old flags (`detach_order_mask`, `anti_adjacency_detach_c_residuals`,
 `order_path_surgery`, `train_struct_gate`, ...) were read by individual loss
 functions. A loss path that did not read a flag ignored it silently. Example:
 `anti_adjacency_detach_c_residuals` had no effect under
-`aggregate_minibatches: true`, so in the v4 run the residual path stayed live
-although the config said it was cut.
+`aggregate_minibatches: true`, so the residual path stayed live although the
+config said it was cut.
 
-Now the loss functions never see a flag. They receive tensors that are
-already cut, so the standard, minibatch-aggregated and unrolled (DARTS) paths
+Now the loss functions never see a routing flag. They receive tensors that are
+already cut, so the standard, minibatch-aggregated, and unrolled (DARTS) paths
 all obey the same config.
+
+Descendant exclusion was removed entirely: the order loss uses its order mask
+directly, and plain HSIC has no adjacency-closure mask.
 
 ## 2. Terms (PyTorch naming)
 
@@ -39,27 +42,26 @@ training:
   gradient_flow:
     fixed: []                     # groups never trainable
     detach:                       # group -> computations (or all)
-      order_scores: [exclusion]
-      struct_gate: [exclusion]
+      order_scores: [order_loss.weight]
+      struct_gate: [l0]
     path_combine: "off"           # off | protect_weight | and
 
 adaptive_training:
   structure:                      # also: joint. Not allowed in other phases.
     gradient_flow:                # REPLACES training-level detach/path_combine
       detach:
-        order_scores: [exclusion]
         struct_gate: all
       path_combine: and
 ```
 
 Rules:
 
-- Omitting `training.gradient_flow` gives the default above (descendant
-  exclusion detached, plain sum).
-- Writing `detach` REPLACES the default map. To keep the exclusion detached,
-  list it explicitly.
-- A phase block replaces `detach` and/or `path_combine` of the training
-  level; there is no merge. A key the phase omits keeps the training value.
+- Omitting `training.gradient_flow` gives `fixed: []`, `detach: {}`, and
+  `path_combine: off`: every supported computation is gradient-connected.
+- Writing `detach` replaces the detach map. An empty map (`detach: {}`) is
+  explicit and equivalent to the default.
+- A phase block replaces `detach` and/or `path_combine` of the training level;
+  there is no merge. A key the phase omits keeps the training value.
 - `fixed` is global; a phase block with `fixed` is an error.
 - Only `joint` and `structure` accept a block. Reconstruction phases never
   train the structure.
@@ -84,14 +86,13 @@ Rules:
 |---|---|---|
 | `structural_forward` | applied edge E (M, pi_S) of the structural forward, hence the residuals: the RESIDUAL path of the order loss (unrolled passes inherit it) | `order_scores`, `struct_gate` |
 | `order_loss.weight` | order mask M used directly in the order loss: the WEIGHT path | `order_scores` |
-| `exclusion` | attached descendant exclusion (soft closure of pi * M) | `order_scores`, `struct_gate` |
 | `l0` | pi_S in the L0 penalty | `struct_gate` |
 
 Built-in cuts (always on, not configurable):
 
 - G_R is detached in every structure forward.
-- The order-loss pair weights are detached, so G_S reaches the order loss
-  only through `structural_forward`.
+- The order-loss pair weights are detached, so G_S reaches the order loss only
+  through `structural_forward`.
 
 The cuts act on the order-factorized selector
 (`OrderFactorizedSelfAttention`). With other attention types only `fixed` and
@@ -119,7 +120,7 @@ Constraints (checked at install):
 
 ## 7. Trainable set per phase (adaptive trainer)
 
-```
+```text
 trainable(phase) = phase type
                    - training.gradient_flow.fixed
                    - groups with detach: all in this phase
@@ -138,8 +139,8 @@ All are hard errors.
    does not read the group.
 3. **Reachability** (static, at startup, for every structure/joint phase of
    the schedule): a trainable cuttable group whose every gradient source is
-   detached or inactive (order loss off, `lambda_l0 = 0`, exclusion not
-   consumed) raises with a per-computation report.
+   detached or inactive (order loss off or `lambda_l0 = 0`) raises with a
+   per-computation report.
 4. **Dead gradient** (runtime): a trainable group whose gradient, over the
    entries the model reads, is exactly 0 (or None) for 5 consecutive
    structural steps raises. Weak or saturated gradients never trigger it.
@@ -158,35 +159,25 @@ The installed flow is logged at each structure/joint phase entry
 | `training.order_path_surgery: X` | `path_combine: X` |
 | `training.freeze_structural_params: true` | `fixed: [structural]` |
 | `training.freeze_reconstruction_params: true` | `fixed: [reconstruction]` |
-| `model.kwargs.order_detach_exclusion: false` | omit `exclusion` from the `detach` lists |
+| `model.kwargs.order_detach_exclusion` | none: descendant exclusion was removed; drop the key |
+| `model.kwargs.order_exclusion_*` | none: descendant exclusion was removed; drop the key |
 | `freeze_query_projection: true` | `fixed: [query_projection]` |
 | `freeze_key_projection: true` | `fixed: [key_projection]` |
 | `adaptive_training.<phase>.train_struct_gate: false` | `<phase>.gradient_flow.detach: {struct_gate: all}` |
 | `adaptive_training.<phase>.weight_path: false` | `<phase>.gradient_flow.detach: {order_scores: [order_loss.weight]}` |
 | `adaptive_training.<phase>.path_surgery: X` | `<phase>.gradient_flow.path_combine: X` |
-
-When a `detach` map is written, re-add the default `exclusion` entries if
-they are still wanted (section 3). Example: `detach_order_mask: true` with
-the default exclusion becomes
-
-```yaml
-gradient_flow:
-  detach:
-    order_scores: [order_loss.weight, exclusion]
-    struct_gate: [exclusion]
-```
+| `gradient_flow.*: exclusion` | remove the entry; the computation no longer exists |
+| `hsic_exclude_descendants`, `hsic_descendant_*`, `hsic_aggregation: attw_descendants` | no direct replacement; use the order loss or one of the surviving HSIC aggregations explicitly |
 
 ## 10. Recipes
 
-G_S left out of the structure phase, order trained by both paths with sign
-AND:
+G_S left out of the structure phase, order trained by both paths with sign AND:
 
 ```yaml
 adaptive_training:
   structure:
     gradient_flow:
       detach:
-        order_scores: [exclusion]
         struct_gate: all
       path_combine: and
 ```
@@ -197,8 +188,7 @@ Order trained by the residual path only:
 training:
   gradient_flow:
     detach:
-      order_scores: [order_loss.weight, exclusion]
-      struct_gate: [exclusion]
+      order_scores: [order_loss.weight]
 ```
 
 Freeze the structural projections for the whole run:
@@ -208,4 +198,3 @@ training:
   gradient_flow:
     fixed: [query_projection, key_projection]
 ```
-

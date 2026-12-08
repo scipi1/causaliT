@@ -1,28 +1,8 @@
 """Surgical gradient checks for the ATTENTION-WEIGHTED HSIC arm.
 
-Context (experiments/1_FOUNDATIONS/2_HSIC/dense_bias): the plain per-pair HSIC
-cannot distinguish the true DAG from a dense one — the pair matrices are
-numerically identical, and descendant-aware WEIGHTS are what make the oracle
-the minimiser.  Two weighting paths exist in the code:
-
-* ``causaliT.utils.descendant_mask.build_hsic_pair_mask``  -> always DETACHED
-  (a differentiable mask would let the model delete its own penalty term);
-* ``use_attention_weighted_hsic`` -> ``hsic_attention_weighted(att_mean, ...)``
-  with ``att_mean = attention_weights.mean(0)`` taken from the LIVE posterior,
-  i.e. NOT detached.
-
-The HSIC_OPT_3 arm relies on the second path actually carrying gradient into
-the query/key parameters THROUGH THE WEIGHTS (so the optimiser can drive the
-weight of a descendant pair to zero).  These tests pin that down:
-
-1. gradient exists and is finite/non-zero;
-2. PATH ISOLATION — with the HSIC values detached the gradient must SURVIVE
-   (it can then only come from the weights), and with the weights detached it
-   must change: the weight channel is live, not incidental;
-3. the documented bypasses of this branch (no descendant mask, no probe pair
-   mask) hold, so the arm's semantics are known;
-4. the homogeneous-mode diagonal carries ~no attention weight, otherwise the
-   irreducible ``HSIC(X_i, r_i)`` term enters the objective.
+``use_attention_weighted_hsic`` maps to ``hsic_attention_weighted`` with the
+batch-mean live posterior as the pair weights.  These tests pin down a live,
+finite weight-gradient channel and the branch's row-mean diagnostics.
 """
 
 import torch
@@ -93,7 +73,7 @@ def _query_params(model):
 
 
 def _forward_parts(model, S, X):
-    """(attention_weights, combined_source, residuals) with the live graph."""
+    """(attention_weights, source_values, residuals) with the live graph."""
     pred_x, attention_weights, _ = model.forward(data_source=S,
                                                  data_intermediate=X)
     x_val = X[:, :, model.val_idx]
@@ -174,18 +154,6 @@ class TestGradientFlows:
 
 class TestArmSemantics:
     """Pin the documented bypasses of this branch (forecaster L1294-1321)."""
-
-    def test_probe_pair_mask_is_none_in_this_branch(self):
-        model = _trained(_model(True))
-        model._gate_enabled = True          # would otherwise skip the stash
-        S, X = _batch()
-        model.train()
-        model._step((S, X), stage="train")
-        assert model._last_probe_pair_mask is None, (
-            "the attention-weighted branch must not stash a probe pair mask "
-            "(descendant masking is bypassed: the attention weight IS the "
-            "pair weight)"
-        )
 
     def test_row_means_off_by_default_in_this_branch(self):
         """Rows are opt-in: without ``log_hsic_rows`` the attention-weighted

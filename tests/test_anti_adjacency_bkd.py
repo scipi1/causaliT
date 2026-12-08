@@ -46,7 +46,7 @@ def _call(keep, seed=0):
     self = _stub(M)
     x, r = _data(seed)
     loss = AttentionSelectorForecaster._anti_adjacency_hsic(
-        self, None, None, causal=(x, r), keep=keep)
+        self, None, None, causal=(x, r), key_keep=keep)
     return loss, M, self
 
 

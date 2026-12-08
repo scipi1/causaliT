@@ -184,7 +184,7 @@ def estimate_hsic_causal_order(
 
     n_targets = residuals.shape[1]
     n_sources = source_values.shape[1]
-    pair_mask = build_offdiagonal_pair_mask(
+    pair_weights = build_offdiagonal_pair_mask(
         n_targets,
         n_sources,
         diagonal_offset=diagonal_offset,
@@ -201,7 +201,7 @@ def estimate_hsic_causal_order(
         nhsic_epsilon=nhsic_epsilon,
         source_kernel=source_kernel,
         bandwidth_multipliers=bandwidth_multipliers,
-        pair_mask=pair_mask,
+        pair_weights=pair_weights,
     ).detach()
     scores = hsic_row_means(pair_matrix).detach()
     if not bool(torch.isfinite(scores).any()):
@@ -240,7 +240,7 @@ def estimate_hsic_causal_order(
                 nhsic_epsilon=nhsic_epsilon,
                 source_kernel=source_kernel,
                 bandwidth_multipliers=bandwidth_multipliers,
-                pair_mask=pair_mask,
+                pair_weights=pair_weights,
             ).detach()
             null_scores.append(hsic_row_means(null_mat).detach())
         null_stack = torch.stack(null_scores)

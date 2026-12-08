@@ -11,8 +11,8 @@ Objectives (``training``):
                                     ``anti_adjacency_test: joint``); causal
                                     term only unless order_loss.anticausal
 
-Shapes: target / residuals ``(B, N)``; order mask ``M[i, j] = P(i before j)``
-and selector weights ``pi`` are ``(N, N)``.
+Shapes: target / residuals ``(B, N)``; order mask ``order_mask[i, j] = P(i before j)``
+and selector weights ``selector_probabilities`` are ``(N, N)``.
 
 Coding Assistant:
     * Nothing here touches the model: the forecaster runs the forwards and
@@ -128,7 +128,7 @@ class AntiAdjacencyConfig:
     mode           causal_only | legacy_anticausal (= order_loss.anticausal)
     terms          causal | both (= order_loss.anticausal)
     support        order (all pairs) | graph (closure of the hard edge draw)
-    nd             soft (relaxed M) | hard (hard order, straight-through)
+    nd             soft (relaxed order_mask) | hard (hard order, straight-through)
     test           pairwise | joint (RESIT: one test per node)
     null           global (scalar nu) | per_pair (closed-form null per pair)
     ratio_floor    clamp C/nu >= 1;  ratio_cap: clamp A/nu <= cap
@@ -284,13 +284,13 @@ def _transform(ratio: torch.Tensor, eps: float, transform: str) -> torch.Tensor:
     return torch.log(eps + ratio)
 
 
-def _pair_weights(pi: torch.Tensor, keep: Optional[torch.Tensor]) -> torch.Tensor:
-    """Off-diagonal pair weights ``pi``, zero for pairs touching a dropped node."""
-    N = pi.shape[0]
-    w = pi * (1.0 - torch.eye(N, device=pi.device, dtype=pi.dtype))
-    if keep is not None:
-        k = keep.detach().to(device=w.device, dtype=w.dtype)
-        if k.dim() == 2:                          # per (child, parent) keep
+def _pair_weights(selector_probabilities: torch.Tensor, key_keep: Optional[torch.Tensor]) -> torch.Tensor:
+    """Off-diagonal pair weights ``selector_probabilities``, zero for pairs touching a dropped node."""
+    N = selector_probabilities.shape[0]
+    w = selector_probabilities * (1.0 - torch.eye(N, device=selector_probabilities.device, dtype=selector_probabilities.dtype))
+    if key_keep is not None:
+        k = key_keep.detach().to(device=w.device, dtype=w.dtype)
+        if k.dim() == 2:                          # per (child, parent) key_keep
             w = w * k * k.transpose(0, 1)
         else:
             k = k.view(-1)
@@ -329,13 +329,13 @@ def _anti_adjacency_stats(C, A, c_term, a_term, w_c, w_a, triu, c_loss, a_loss,
 def anti_adjacency_loss(
     target: torch.Tensor,
     r_c: torch.Tensor,
-    M: torch.Tensor,
-    pi: torch.Tensor,
+    order_mask: torch.Tensor,
+    selector_probabilities: torch.Tensor,
     cfg: "AntiAdjacencyConfig",
     kernel: KernelOpts,
     r_a: Optional[torch.Tensor] = None,
     nu_global: float = 1.0,
-    keep: Optional[torch.Tensor] = None,
+    key_keep: Optional[torch.Tensor] = None,
     graph: Optional[Tuple[torch.Tensor, torch.Tensor, bool]] = None,
     surgery: bool = False,
     anticausal_surgery: bool = False,
@@ -351,11 +351,11 @@ def anti_adjacency_loss(
 
     Args:
         target, r_c: node values and causal residuals ``(B, N)``.
-        M: relaxed order (gradient-carrying; hard/ST-mixed by the caller).
-        pi: detached pair weights (selector probability; ones for nd=hard).
+        order_mask: relaxed order (gradient-carrying; hard/ST-mixed by the caller).
+        selector_probabilities: detached pair weights (selector probability; ones for nd=hard).
         r_a: anti-causal residuals (legacy_anticausal); None reuses ``r_c``.
         nu_global: permutation-null mean, used when ``cfg.null == global``.
-        keep: BKD keep vector ``(N,)`` / matrix; a pair needs both kept.
+        key_keep: BKD key_keep vector ``(N,)`` / matrix; a pair needs both kept.
         graph: ``(U, sel, has_cycle)`` from ``graph_supports`` (support=graph).
         surgery, anticausal_surgery: also return the path-split losses.
 
@@ -385,11 +385,11 @@ def anti_adjacency_loss(
     U, sel, has_cycle = graph if graph is not None else (None, None, False)
     floor, cap = cfg.ratio_floor, cfg.ratio_cap
 
-    def pair_ratios(Mw, Hc, Ha):
+    def pair_ratios(order_weights, Hc, Ha):
         """Symmetric (C, A) pair ratios; each direction divided by its null."""
         rc = Hc.transpose(0, 1) / (nu if nu_c is None else nu_c.transpose(0, 1))
         ra = Ha / (nu if nu_a is None else nu_a)
-        Cd, Ad = Mw * rc, Mw * ra
+        Cd, Ad = order_weights * rc, order_weights * ra
         C_ = (Cd + Cd.transpose(0, 1)).clamp_min(0.0)
         A_ = (Ad + Ad.transpose(0, 1)).clamp_min(0.0)
         if U is not None:                         # unconnected: both C tests hold
@@ -400,44 +400,44 @@ def anti_adjacency_loss(
             A_ = A_.clamp_max(cap)
         return C_, A_
 
-    C, A = pair_ratios(M, H_c, H_a)
+    C, A = pair_ratios(order_mask, H_c, H_a)
     tf = cfg.transform
     c_term = _transform(C, eps, tf)
     a_term = (torch.zeros_like(c_term) if cfg.terms == "causal"
               else -a * _transform(A, eps, tf))
 
-    w_c = _pair_weights(pi, keep)
+    w_c = _pair_weights(selector_probabilities, key_keep)
     w_a = w_c if sel is None else w_c * sel
-    N = M.shape[0]
-    off = 1.0 - torch.eye(N, device=M.device, dtype=M.dtype)
+    N = order_mask.shape[0]
+    off = 1.0 - torch.eye(N, device=order_mask.device, dtype=order_mask.dtype)
     triu = torch.triu(off, diagonal=1).bool()
     wc_sum = w_c[triu].sum().clamp_min(1e-12)
     wa_sum = w_a[triu].sum().clamp_min(1e-12)
     c_loss = (w_c[triu] * c_term[triu]).sum() / wc_sum
     if cfg.aggregation == "row_max_rest":
-        support = (M.detach().T > 0.5) & (w_c > 0) & off.bool()
+        support = (order_mask.detach().T > 0.5) & (w_c > 0) & off.bool()
         c_loss = row_max_rest_mean(c_term, support)
     a_loss = (w_a[triu] * a_term[triu]).sum() / wa_sum
     loss = c_loss + a_loss
 
     paths: Dict[str, torch.Tensor] = {}
     if surgery and torch.is_grad_enabled():
-        def c_path(Mw, Hc):
+        def c_path(order_weights, Hc):
             if cfg.aggregation == "row_max_rest":
-                terms = _transform(pair_ratios(Mw, Hc, H_a.detach())[0], eps, tf)
+                terms = _transform(pair_ratios(order_weights, Hc, H_a.detach())[0], eps, tf)
                 return row_max_rest_mean(terms, support)
-            r = pair_ratios(Mw, Hc, H_a.detach())[0][triu]
+            r = pair_ratios(order_weights, Hc, H_a.detach())[0][triu]
             return (w_c[triu] * _transform(r, eps, tf)).sum() / wc_sum
 
-        def a_path(Mw, Ha):
-            r = pair_ratios(Mw, H_c.detach(), Ha)[1][triu]
+        def a_path(order_weights, Ha):
+            r = pair_ratios(order_weights, H_c.detach(), Ha)[1][triu]
             return (w_a[triu] * _transform(r, eps, tf)).sum() / wa_sum
 
-        paths = {"c_path": loss, "c_weight": c_path(M, H_c.detach()),
-                 "c_residual": c_path(M.detach(), H_c)}
+        paths = {"c_path": loss, "c_weight": c_path(order_mask, H_c.detach()),
+                 "c_residual": c_path(order_mask.detach(), H_c)}
         if anticausal_surgery:
-            paths["a_weight"] = -a * a_path(M, H_a.detach())
-            paths["a_residual"] = -a * a_path(M.detach(), H_a)
+            paths["a_weight"] = -a * a_path(order_mask, H_a.detach())
+            paths["a_residual"] = -a * a_path(order_mask.detach(), H_a)
 
     stats = _anti_adjacency_stats(C, A, c_term, a_term, w_c, w_a, triu, c_loss,
                                   a_loss, nu, nu_a, U, has_cycle, floor, cap)
@@ -448,11 +448,11 @@ def anti_adjacency_loss(
 def joint_nd_loss(
     target: torch.Tensor,
     r_c: torch.Tensor,
-    M: torch.Tensor,
+    order_mask: torch.Tensor,
     cfg: "AntiAdjacencyConfig",
     sigma: Any,
     adaptive: bool,
-    keep: Optional[torch.Tensor] = None,
+    key_keep: Optional[torch.Tensor] = None,
     surgery: bool = False,
 ) -> Tuple[torch.Tensor, Dict[str, Any], Dict[str, torch.Tensor]]:
     """
@@ -462,15 +462,15 @@ def joint_nd_loss(
         (transform=linear: mean_i T_i / nu_i)
 
     T_i = joint HSIC of r_i and X_ND(i) (product-RBF set kernel), nu_i its
-    exact permutation-null mean (detached).  ND(i) from ``M`` (use the hard
+    exact permutation-null mean (detached).  ND(i) from ``order_mask`` (use the hard
     order with straight-through gradient).  Returns ``(loss, stats, paths)``.
     """
     eps = cfg.eps
-    N = M.shape[0]
-    off = 1.0 - torch.eye(N, device=M.device, dtype=M.dtype)
-    W = M.transpose(0, 1) * off                   # [t, s]: s earlier than t
-    if keep is not None:
-        k = keep.detach().to(W)
+    N = order_mask.shape[0]
+    off = 1.0 - torch.eye(N, device=order_mask.device, dtype=order_mask.dtype)
+    W = order_mask.transpose(0, 1) * off                   # [t, s]: s earlier than t
+    if key_keep is not None:
+        k = key_keep.detach().to(W)
         W = W * (k if k.dim() == 2 else k.view(1, -1) * k.view(-1, 1))
 
     def node_loss(Wm, r):

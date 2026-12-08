@@ -137,11 +137,11 @@ class TestToleranceCalibration:
         combined = torch.randn(B, Ssrc)
         residuals = torch.randn(B, T)
         fc._collect_hsic_null_sample(
-            combined_source=combined,
+            source_values=combined,
             residuals=residuals,
             attention_weights=None,
             bkd_keep_mask=None,
-            hsic_pair_mask=None,
+            hsic_pair_weights=None,
         )
         # calibration_batches=1 -> finalized immediately, tolerance replaced
         assert fc._hsic_null_calib_remaining == 0

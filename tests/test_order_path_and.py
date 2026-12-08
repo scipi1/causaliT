@@ -62,7 +62,7 @@ def test_structural_backward_applies_and():
 
 from causaliT.training.core import gradient_flow as gflow  # noqa: E402
 
-_WEIGHT_OFF = {"order_scores": ["order_loss.weight", "exclusion"]}
+_WEIGHT_OFF = {"order_scores": ["order_loss.weight"]}
 
 
 def _forecaster(**aa_kw):

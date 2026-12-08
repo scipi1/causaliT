@@ -90,7 +90,7 @@ def test_multiscale_pair_mask_still_skips_pairs():
         residuals,
         adaptive_bandwidth=True,
         bandwidth_multipliers=MULTIPLIERS,
-        pair_mask=mask,
+        pair_weights=mask,
     )
     assert torch.isfinite(value)
 

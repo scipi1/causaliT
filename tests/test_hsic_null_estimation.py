@@ -49,11 +49,11 @@ def _hsic_kw(fc) -> dict:
 def _replicates(fc, src, res, n_perms=100, seed=123):
     gen = torch.Generator().manual_seed(seed)
     return fc._hsic_permutation_replicates(
-        combined_source=src,
+        source_values=src,
         residuals=res,
         attention_weights=None,
         bkd_keep_mask=None,
-        hsic_pair_mask=None,
+        hsic_pair_weights=None,
         n_perms=n_perms,
         generator=gen,
     )
@@ -61,7 +61,7 @@ def _replicates(fc, src, res, n_perms=100, seed=123):
 
 def _observed(fc, src, res) -> float:
     return float(hsic_cross_per_pair(
-        src, res, pair_mask=None, return_matrix=False, **_hsic_kw(fc),
+        src, res, pair_weights=None, return_matrix=False, **_hsic_kw(fc),
     ))
 
 
