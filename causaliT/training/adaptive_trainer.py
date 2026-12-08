@@ -1824,6 +1824,9 @@ class PhaseController(Callback):
         # Gradient flow of the phase: trainability (phase type, fixed groups,
         # 'all' detaches), the per-computation cuts and the path combination.
         self._apply_gradient_flow(pl_module, phase, struct_params, recon_params)
+        feature_hook = getattr(pl_module, "set_structural_feature_phase", None)
+        if callable(feature_hook):
+            feature_hook(phase, resume=resume)
 
         # Joint side loader (structure split for the HSIC residual); cleared
         # in every other phase so fold B / the in-batch residual is used.
@@ -2029,7 +2032,8 @@ class PhaseController(Callback):
         base = getattr(pl_module, "gradient_flow_base", None)
         if base is None:
             base = gflow.resolve_training(self.config.get("training"))
-        block = self._phase_cfg(phase) if phase in gflow.STRUCT_PHASES else None
+        block = self._phase_cfg(phase) if phase in gflow.STRUCT_PHASES else (
+            self.config.get("adaptive_training", {}).get(phase, {}))
         return gflow.resolve_phase(base, phase, block)
 
     def _phase_trainable(self, pl_module, phase, cfg, struct_params, recon_params):
@@ -2360,6 +2364,10 @@ class PhaseController(Callback):
             if any(p.requires_grad != (id(p) in want) for p in params):
                 raise RuntimeError(
                     f"[adaptive] {group} params trainability mismatch at '{phase}' entry.")
+
+        features = getattr(pl_module, "structural_features", None)
+        if features is not None and any(p.requires_grad or p.grad is not None for p in features.parameters()):
+            raise RuntimeError("Structural features must be frozen outside their isolated fitting block.")
 
         # 3. Gate mode matches the phase spec on every gated module.
         want_dense, want_eval = self._dense_gate_expected(phase)

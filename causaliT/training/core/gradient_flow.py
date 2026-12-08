@@ -34,6 +34,12 @@ Groups (parameter-name substrings)::
     key_projection    structural W_K                                    (fixed / all)
     structural        every structural-routing parameter                (fixed / all)
     reconstruction    every reconstruction-routing parameter            (fixed / all)
+    structural_features  forecaster-owned adaptive kernel parameters
+
+Structural features accept structural_loss / feature_power cuts. Only their
+isolated reconstruction-side optimizer updates them; structural forwards always
+use detached feature parameters, retaining derivatives through residual inputs.
+Reconstruction phases may override only this group's detach map.
 
 Computations (where an intermediate is consumed)::
 
@@ -76,18 +82,20 @@ GROUP_PATTERNS: Dict[str, Tuple[str, ...]] = {
     "query_embed": ("query_embed",),
     "query_projection": ("query_projection",),
     "key_projection": ("key_projection",),
+    "structural_features": ("structural_features",),
 }
 #: Routing aliases, resolved from the forecaster's parameter groups.
 ROUTING_GROUPS = ("structural", "reconstruction")
 GROUPS = tuple(GROUP_PATTERNS) + ROUTING_GROUPS
 
-COMPUTATIONS = ("structural_forward", "order_loss.weight", "l0")
+COMPUTATIONS = ("structural_forward", "order_loss.weight", "l0", "structural_loss", "feature_power")
 ALL = "all"
 
 #: Computations that consume each group (others are meaningless for it).
 CUTTABLE: Dict[str, Tuple[str, ...]] = {
     "order_scores": ("structural_forward", "order_loss.weight"),
     "struct_gate": ("structural_forward", "l0"),
+    "structural_features": ("structural_loss", "feature_power"),
 }
 
 PATH_COMBINE = ("off", "protect_weight", "and")
@@ -149,6 +157,8 @@ class GradientFlowConfig:
         (``all`` expands to every computation the group feeds)."""
         out = set()
         for g, cs in self.detach.items():
+            if g == "structural_features":
+                continue  # Forecaster-owned; never send these cuts to attention.
             for c in (CUTTABLE.get(g, ()) if ALL in cs else cs):
                 out.add((g, c))
         return frozenset(out)
@@ -297,8 +307,12 @@ def resolve_phase(base: GradientFlowConfig, phase: str,
         return base
     where = f"adaptive_training.{phase}.gradient_flow"
     if phase not in STRUCT_PHASES:
-        raise ValueError(f"{where}: only {STRUCT_PHASES} accept gradient_flow "
-                         "(reconstruction phases never train the structure).")
+        if (not isinstance(block, Mapping)
+                or phase not in ("reconstruct", "warmup", "final_reconstruct")
+                or set(block) != {"detach"}
+                or not isinstance(block.get("detach"), Mapping)
+                or set(block["detach"]) != {"structural_features"}):
+            raise ValueError(f"{where}: reconstruction phases only accept structural_features detaches.")
     if not isinstance(block, Mapping):
         raise ValueError(f"{where} must be a mapping.")
     if "fixed" in block:
@@ -325,6 +339,10 @@ def group_params(model: torch.nn.Module, group: str,
                  ) -> List[Tuple[str, torch.nn.Parameter]]:
     """``(name, param)`` of ``group``; routing aliases come from the lists.
     Objects without ``named_parameters`` (lightweight stubs) own no group."""
+    if group == "structural_features":
+        features = getattr(model, "structural_features", None)
+        return ([(f"structural_features.{n}", p) for n, p in features.named_parameters()]
+                if features is not None else [])
     named = getattr(model, "named_parameters", None)
     if not callable(named):
         return []

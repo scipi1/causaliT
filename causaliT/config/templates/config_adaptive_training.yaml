@@ -173,6 +173,22 @@ adaptive_training:
 
   # --- RECONSTRUCT phase ----------------------------------------------------
   reconstruct:
+    # Requires training.structural_features.backend: adaptive_rff and aggregated
+    # pairwise causal-only HSIC. Warmup/final_reconstruct do not inherit active.
+    optimize_structural_features:
+      active: false
+      objective: power
+      optimizer: adam
+      lr: 0.001
+      weight_decay: 0.0
+      every_n_epochs: 1
+      steps_per_fit: 5
+      max_samples: 2048
+      variance_floor: 0.000001
+      regularization: 0.001
+      grad_clip_norm: 1.0
+      pair_support: current_order
+      seed: 0
     max_epochs: 100                # per-phase safety cap
     min_epochs: 0                  # floor: suppress the plateau early-exit until
                                    # the phase has run >= N epochs (every

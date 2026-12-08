@@ -72,7 +72,8 @@ def joint_objective(T, nu, valid, cfg):
 class EpochHSICAggregator:
     """Frozen per-epoch global statistics + per-step surrogate."""
 
-    def __init__(self, cfg, opts: Dict[str, Any]):
+    def __init__(self, cfg, opts: Dict[str, Any], features=None):
+        self.features = features
         self.cfg = cfg
         self.multipliers = tuple(opts.get("bandwidth_multipliers", DEFAULT_MULTIPLIERS))
         self.dim_per_scale = int(opts.get("rff_dim_per_scale", 32))
@@ -83,6 +84,9 @@ class EpochHSICAggregator:
 
     # ------------------------------------------------------------------
     def _rff_for(self, N, device, dtype):
+        if self.features is not None:
+            self.rff = self.features
+            return self.rff
         if self.rff is None or self.rff.omega.shape[0] != 2 * N:
             # Independent draws for sources (rows :N) and residuals (N:).
             self.rff = MultiscaleRFF(2 * N, self.dim_per_scale, self.multipliers,
@@ -95,6 +99,9 @@ class EpochHSICAggregator:
         return self.rff.features(x, st["sig_src"], offset=0)
 
     def _res_feats(self, r, st):
+        if (self.features is not None and "feature_version" in st
+                and st["feature_version"] != int(self.features.version)):
+            raise RuntimeError("Stale HSIC cache after structural feature update.")
         return self.rff.features(r, st["sig_res"], offset=r.shape[1])
 
     @property
@@ -120,6 +127,8 @@ class EpochHSICAggregator:
         """
         n, N = target.shape
         self._rff_for(N, target.device, target.dtype)
+        if self.features is not None and bool(self.features.initialized):
+            sigmas = (self.features.sigma[:N], self.features.sigma[N:])
         if sigmas is None:
             sig_src, sig_res = median_bandwidths(target), median_bandwidths(residuals)
             for j, value in enumerate(sig_res):
@@ -149,7 +158,8 @@ class EpochHSICAggregator:
             else:
                 L, _, _ = pairwise_objective(Hg, st["nu"], M_hard, self.cfg)
             (coef,) = torch.autograd.grad(L, Hg)
-        st.update(coef=coef.detach(), L=L.detach())
+        st.update(coef=coef.detach(), L=L.detach(),
+                  feature_version=int(self.features.version) if self.features is not None else None)
         self.state = st
         return self.stats()
 

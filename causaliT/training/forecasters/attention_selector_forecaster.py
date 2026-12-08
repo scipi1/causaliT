@@ -4118,6 +4118,7 @@ class AttentionSelectorForecaster(pl.LightningModule):
         clock increment, so the first epoch always sees ``mu(0) = 1`` and the
         centroid initialisation is untouched.
         """
+        self._feature_epoch_phase = getattr(self, "_feature_phase", None)
         self._set_selector_transition(self.current_epoch)
         oa = self.model.order_attention()
         if oa is not None and hasattr(oa, 'order_tau_rho'):
@@ -4474,7 +4475,7 @@ class AttentionSelectorForecaster(pl.LightningModule):
             # --- Manual optimization with dual backward ---
             # Both backward passes must complete BEFORE any optimizer step,
             # otherwise in-place parameter updates invalidate the computation graph.
-            opt_recon, opt_struct = self.optimizers()
+            opt_recon, opt_struct = self.optimizers()[:2]
 
             # Single forward pass + loss computation (shared)
             total_loss, _, _ = self._step(batch=batch, stage="train")
@@ -4689,7 +4690,20 @@ class AttentionSelectorForecaster(pl.LightningModule):
         if oa is not None:
             oa.set_epoch_order(None)
 
+    def set_structural_feature_phase(self, phase, resume=False):
+        from causaliT.training.forecaster_utils.structural_feature_optimization import set_feature_phase
+        set_feature_phase(self, phase, resume)
+
+    def on_validation_epoch_start(self):
+        # Lightning may wrap validation in inference_mode; fitting is training
+        # work on the reconstruction split, never on validation observations.
+        from causaliT.training.forecaster_utils.structural_feature_optimization import maybe_fit_features
+        with torch.inference_mode(False):
+            maybe_fit_features(self)
+
     def on_train_epoch_end(self):
+        from causaliT.training.forecaster_utils.structural_feature_optimization import maybe_fit_features
+        maybe_fit_features(self)
         self._end_hsic_aggregation_epoch()
         # Learnable Sinkhorn temperature of the order (order_tau_learnable).
         oa_get = getattr(self.model, "order_attention", None)
@@ -4983,6 +4997,13 @@ class AttentionSelectorForecaster(pl.LightningModule):
                 EpochHSICAggregator)
             self._hsic_agg = EpochHSICAggregator(
                 aa, dict(tr.get('hsic_aggregation_opts', None) or {}))
+        from causaliT.training.forecaster_utils.structural_feature_optimization import setup_features
+        self.structural_features = setup_features(self, config)
+        self._structural_feature_params = (self.structural_features.fitting_parameters()
+                                          if self.structural_features is not None else [])
+        if self.structural_features is not None:
+            self._hsic_agg.features = self.structural_features
+        self._feature_phase = None
         # order_tau_lr_mult: lr multiplier of the learnable Sinkhorn log tau
         # (own param group of the structural optimizer).
         self.order_tau_lr_mult = float(tr.get("order_tau_lr_mult", 1.0))
@@ -5049,6 +5070,14 @@ class AttentionSelectorForecaster(pl.LightningModule):
                     setattr(self, f"_{key}_loss", value)
                 return paths["c_path"]
             return agg.step_loss(target, r_c, order_mask)
+
+        if getattr(self, "structural_features", None) is not None:
+            from causaliT.training.forecaster_utils.structural_feature_optimization import evaluate_features
+            loss, stats, paths = evaluate_features(self, target, r_c, order_mask)
+            self._last_anti_adjacency_stats = stats
+            for key, value in paths.items():
+                setattr(self, f"_{key}_loss", value)
+            return loss
 
         if cfg.test == "joint":
             loss, stats, paths = joint_nd_loss(target, r_c, order_mask, cfg, sigma, adaptive,
@@ -5555,7 +5584,9 @@ class AttentionSelectorForecaster(pl.LightningModule):
                 g = opt_struct.param_groups[0]
                 g["params"] = [p for p in g["params"] if p is not tau]
                 opt_struct.add_param_group({"params": [tau], "lr": g["lr"] * self.order_tau_lr_mult})
-            return [opt_recon, opt_struct]   # recon first -> matches training_step unpack
+            from causaliT.training.forecaster_utils.structural_feature_optimization import make_feature_optimizer
+            feature_opt = make_feature_optimizer(self)
+            return [opt_recon, opt_struct] + ([feature_opt] if feature_opt is not None else [])
         else:
             recon_cfg = get_recon_optimizer_config(tc)
             return make_optimizer(list(self.model.parameters()), **recon_cfg)
@@ -5905,6 +5936,9 @@ class AttentionSelectorForecaster(pl.LightningModule):
             return set()
         ids = set()
         for group in cfg.fixed:
+            if group == "structural_features":
+                ids.update(id(p) for p in getattr(self, "_structural_feature_params", ()))
+                continue
             for _, p in gflow.group_params(
                     self.model, group, getattr(self, "_structural_params", ()),
                     getattr(self, "_reconstruction_params", ())):
