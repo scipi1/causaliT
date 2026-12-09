@@ -114,7 +114,13 @@ class PeriodicDAGMetrics(Callback):
     * ``dag/order_pair_acc_full`` / ``dag/order_kendall_full`` --
       HOMOGENEOUS mode only: causal-order agreement of the posterior's
       outgoing-edge mass with the true DAG (ancestor-pair accuracy and
-      Kendall-style concordance with the true topological depth).  With
+      Kendall-style concordance with the true topological depth).
+    * ``dag/gs_*``               -- HOMOGENEOUS + order-factorized G_S only:
+      selectivity of the structural gate before the order mask (AUROC, open
+      fraction per parent / ancestor / other class, spread of the start
+      across nodes) and, with the geometric transitive correction, its mean
+      weight per class, ``dag/gs_tc_selectivity`` (ancestor / parent weight)
+      and ``dag/gs_tc_parents_cut`` (true parents receiving any weight).  With
       ``causal_order.enabled``, ``dag/order_pair_acc_hsic`` /
       ``dag/order_kendall_hsic`` score the detached residual-HSIC order
       estimate the same way.
@@ -284,6 +290,7 @@ class PeriodicDAGMetrics(Callback):
                 self._log_order_metrics(pl_module, att_full)
                 self._log_sink_metrics(pl_module, att_full)
                 self._log_order_errors(pl_module)
+                self._log_gate_selectivity(pl_module)
             elif "full" not in self._warned_skip:
                 self._warned_skip.add("full")
                 logger.warning(
@@ -348,6 +355,35 @@ class PeriodicDAGMetrics(Callback):
             if "order_err" not in self._warned_skip:
                 self._warned_skip.add("order_err")
                 logger.warning(f"PeriodicDAGMetrics: order-error metrics failed: {e}")
+
+    # -- G_S selectivity (order-factorized selector) -----------------------
+    def _log_gate_selectivity(self, pl_module: LightningModule):
+        """``dag/gs_*``: selectivity of the structural gate G_S itself.
+
+        Reads ``pi_S`` (P(gate open), BEFORE the order mask) of the order
+        block, child <- parent, and the last transitive-correction weights
+        when the geometric G_S has the correction on (see
+        ``metrics.gate_selectivity_metrics``).  No-op without G_S.
+        """
+        try:
+            oa_get = getattr(pl_module.model, "order_attention", None)
+            oa = oa_get() if callable(oa_get) else None
+            if oa is None or not getattr(oa, "struct_selector_on", False):
+                return
+            with torch.no_grad():
+                gate = oa.edge_prob().detach().cpu().numpy().T     # child <- parent
+            W = getattr(oa, "last_transitive_W", None)
+            W = None if W is None else W.detach().cpu().numpy()
+            if gate.shape != self._true_full.shape:
+                return
+            res = M.gate_selectivity_metrics(gate, self._true_full, W,
+                                             threshold=getattr(oa, "existence_threshold", 0.5))
+            for key, value in res.items():
+                self._log(pl_module, f"dag/gs_{key}", value)
+        except Exception as e:   # pragma: no cover - diagnostics only
+            if "gate_sel" not in self._warned_skip:
+                self._warned_skip.add("gate_sel")
+                logger.warning(f"PeriodicDAGMetrics: G_S selectivity metrics failed: {e}")
 
     # -- causal-order agreement ------------------------------------------
     def _log_order_metrics(self, pl_module: LightningModule,

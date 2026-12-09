@@ -9,7 +9,7 @@ from causaliT.training.forecaster_utils.structural_feature_optimization import (
     DEFAULTS, evaluate_features, fit_feature_tensors, phase_options, setup_features)
 from causaliT.training.structural_losses import AntiAdjacencyConfig
 from causaliT.utils.hsic_rff import MultiscaleRFF
-from causaliT.utils.structural_features import AdaptiveRFF
+from causaliT.utils.structural_features import AdaptiveRFF, feature_power
 
 
 @pytest.fixture
@@ -53,6 +53,42 @@ def test_fit_changes_only_features_and_improves_training_power(data):
     assert x.grad is None and r.grad is None
     assert all(p.grad is None and not p.requires_grad for p in f.parameters())
     assert int(f.updates) == 3
+
+
+def _loop_feature_power(features, x, r, support, floor):
+    """Reference per-pair loop (the pre-vectorization implementation)."""
+    phi = features.features(x, offset=0, detached=False)
+    z = features.features(r, offset=x.shape[1], detached=False)
+    phi, z = phi - phi.mean(0), z - z.mean(0)
+    total = phi.new_zeros(())
+    for t, s in (support > 0).nonzero():
+        a, b = phi[:, s], z[:, t]
+        c = a.T @ b / x.shape[0]
+        v = 4 * ((a @ c) * b).sum(-1).var(unbiased=False)
+        total = total + support[t, s] * c.square().sum() / (v + floor).sqrt()
+    return total / support.sum()
+
+
+@pytest.mark.parametrize("chunk", [2 ** 25, 1])
+def test_vectorized_feature_power_matches_loop(data, chunk):
+    x, r, mask = data
+    f = bank()
+    f.initialize(x, r)
+    with torch.no_grad():
+        f.bandwidth_logits.normal_(0, 0.5, generator=torch.Generator().manual_seed(1))
+        f.weight_logits.normal_(0, 0.5, generator=torch.Generator().manual_seed(2))
+    support = mask.T * torch.rand(mask.shape, dtype=x.dtype,
+                                  generator=torch.Generator().manual_seed(3)).T
+    params = f.fitting_parameters()
+    for p in params:
+        p.requires_grad_(True)
+    ref = _loop_feature_power(f, x, r, support, 1e-6)
+    g_ref = torch.autograd.grad(ref, params)
+    new = feature_power(f, x, r, support, 1e-6, max_chunk_elems=chunk)
+    g_new = torch.autograd.grad(new, params)
+    torch.testing.assert_close(new, ref, rtol=1e-10, atol=1e-12)
+    for a, b in zip(g_new, g_ref):
+        torch.testing.assert_close(a, b, rtol=1e-9, atol=1e-12)
 
 
 def test_frozen_parameters_preserve_first_and_second_input_derivatives(data):

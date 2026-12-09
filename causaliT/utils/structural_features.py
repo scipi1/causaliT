@@ -91,26 +91,33 @@ class AdaptiveRFF(nn.Module):
             weights * (weights.clamp_min(1e-12) * weights.shape[-1]).log()).sum(-1).mean()
 
 
-def feature_power(features, x, r, support, variance_floor=1e-6):
+def feature_power(features, x, r, support, variance_floor=1e-6, max_chunk_elems=2 ** 25):
     """Mean H/sqrt(v1 + floor) over supported pairs, without null centering.
 
     The plug-in v1=4 Var(a_i^T C b_i) is an alternative asymptotic variance,
     not a permutation variance or a calibrated test near independence.
+    Pairs are batched; ``max_chunk_elems`` bounds the (P, n, D) intermediates.
     """
-    if x.shape[0] < 4:
+    n = x.shape[0]
+    if n < 4:
         raise ValueError("Feature power requires at least four samples.")
     phi = features.features(x.detach(), offset=0, detached=False)
     z = features.features(r.detach(), offset=x.shape[1], detached=False)
     phi, z = phi - phi.mean(0), z - z.mean(0)
-    pairs = (support.detach() > 0).nonzero()
+    support = support.detach()
+    pairs = (support > 0).nonzero()
     if not len(pairs):
         raise ValueError("Feature power requires nonempty pair support.")
+    t_idx, s_idx = pairs[:, 0], pairs[:, 1]
+    w = support[t_idx, s_idx].to(phi)
+    chunk = max(1, int(max_chunk_elems) // (n * phi.shape[-1]))
     total = phi.new_zeros(())
-    weight = support.detach().sum()
-    for t, s in pairs:
-        a, b = phi[:, s], z[:, t]
-        c = a.T @ b / x.shape[0]
-        h = ((a @ c) * b).sum(-1)
-        v = 4 * h.var(unbiased=False)
-        total = total + support[t, s].detach() * c.square().sum() / (v + variance_floor).sqrt()
-    return total / weight
+    for a0 in range(0, len(pairs), chunk):
+        sl = slice(a0, a0 + chunk)
+        a = phi[:, s_idx[sl]].transpose(0, 1)          # (P, n, D)
+        b = z[:, t_idx[sl]].transpose(0, 1)            # (P, n, D)
+        c = torch.bmm(a.transpose(1, 2), b) / n         # (P, D, D)
+        h = (torch.bmm(a, c) * b).sum(-1)               # (P, n)
+        v = 4 * h.var(dim=1, unbiased=False)
+        total = total + (w[sl] * c.square().sum((1, 2)) / (v + variance_floor).sqrt()).sum()
+    return total / support.sum()

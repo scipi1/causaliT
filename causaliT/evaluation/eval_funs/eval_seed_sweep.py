@@ -722,6 +722,6 @@ if __name__ == "__main__":
     if df_ate is not None:
         print(df_ate.to_string())
     else:
-        print("(not available — no eval_ate_mc results found)")
+        print("(not available - no eval_ate_mc results found)")
     print("\n--- Experiment Summary ---")
     print(df_exp.to_string())

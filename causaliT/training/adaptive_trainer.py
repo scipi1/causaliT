@@ -1763,7 +1763,8 @@ class PhaseController(Callback):
         oa = getattr(model, "order_attention", lambda: None)() if model else None
         p = getattr(oa, "struct_gate_logits", None) if oa is not None else None
         if p is None:
-            raise ValueError("struct_gate_logit_reset requires a gated G_S.")
+            raise ValueError("struct_gate_logit_reset requires a gated G_S with free "
+                             "logits (struct_gate_param='free').")
         with torch.no_grad():
             p.fill_(self.struct_gate_logit_reset)
         logger.info("[adaptive] G_S logits reset to %.4g.", self.struct_gate_logit_reset)
@@ -2000,12 +2001,16 @@ class PhaseController(Callback):
 
     @staticmethod
     def _struct_gate_ids(pl_module: pl.LightningModule) -> set:
-        """ids of the G_S logits (``struct_gate_logits``); empty without G_S."""
+        """ids of the G_S parameters (``struct_gate_logits``, or the geometric
+        ``struct_gate_query`` / ``struct_gate_log_scale``); empty without G_S."""
         model = getattr(pl_module, "model", None)
         get = getattr(model, "order_attention", None)
         oa = get() if callable(get) else None
-        p = getattr(oa, "struct_gate_logits", None) if oa is not None else None
-        return {id(p)} if isinstance(p, torch.nn.Parameter) else set()
+        if oa is None:
+            return set()
+        names = ("struct_gate_logits", "struct_gate_query", "struct_gate_log_scale")
+        return {id(p) for p in (getattr(oa, n, None) for n in names)
+                if isinstance(p, torch.nn.Parameter)}
 
     # Phases whose block may carry ``structural_grad`` (the only phases that
     # train the structure; ``alternate`` uses the ``structure`` block).
@@ -2088,7 +2093,8 @@ class PhaseController(Callback):
         return gflow.LossContext(
             order_loss_on=bool(getattr(aa, "on", False)),
             l0_active=l0 > 0.0,
-            gate_on=getattr(oa, "struct_gate_logits", None) is not None,
+            gate_on=(getattr(oa, "struct_gate_logits", None) is not None
+                     or getattr(oa, "struct_gate_query", None) is not None),
         )
 
     def _validate_gradient_flow(self, pl_module, struct_params, recon_params) -> None:

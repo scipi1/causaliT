@@ -78,7 +78,7 @@ import torch
 #: Group -> parameter-name substrings (matched against named_parameters).
 GROUP_PATTERNS: Dict[str, Tuple[str, ...]] = {
     "order_scores": ("order_scores", "order_log_tau", "order_tau_rho"),
-    "struct_gate": ("struct_gate_logits",),
+    "struct_gate": ("struct_gate_logits", "struct_gate_query", "struct_gate_log_scale"),
     "query_embed": ("query_embed",),
     "query_projection": ("query_projection",),
     "key_projection": ("key_projection",),
@@ -359,6 +359,9 @@ def read_mask(name: str, p: torch.Tensor) -> Optional[torch.Tensor]:
     if name.endswith("struct_gate_logits") and p.dim() == 2:
         return torch.triu(torch.ones(p.shape, dtype=torch.bool, device=p.device),
                           diagonal=1)
+    if name.endswith("struct_gate_query") and p.dim() == 2:
+        # Geometric G_S: the self-coordinate of each child is masked out.
+        return ~torch.eye(p.shape[0], p.shape[1], dtype=torch.bool, device=p.device)
     return None
 
 

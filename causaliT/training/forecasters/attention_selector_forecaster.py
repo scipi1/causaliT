@@ -4409,7 +4409,8 @@ class AttentionSelectorForecaster(pl.LightningModule):
         named = []
         for group in ("order_scores", "struct_gate"):
             for name, p in gflow.group_params(self.model, group):
-                if p.requires_grad and name.endswith(("order_scores", "struct_gate_logits")):
+                if p.requires_grad and name.endswith(("order_scores", "struct_gate_logits",
+                                                      "struct_gate_query")):
                     named.append((group, name, p))
         if not named:
             return

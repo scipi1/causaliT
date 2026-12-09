@@ -108,7 +108,7 @@ class GradientJacobianLogger(Callback):
                     for g in self.current_epoch_gradients}
         np.savez_compressed(save_path, **jacobians)
         
-        print(f"✓ Saved Jacobian matrices for epoch {current_epoch} to {save_path}")
+        print(f"[OK] Saved Jacobian matrices for epoch {current_epoch} to {save_path}")
         
         # Clear memory
         self.current_epoch_gradients = []

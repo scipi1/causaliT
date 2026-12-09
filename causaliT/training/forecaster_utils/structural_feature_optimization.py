@@ -156,15 +156,39 @@ def fit_feature_tensors(features, x, r, support, optimizer, opts, backward=None)
     before = None
     accepted = 0
     norm = torch.tensor(0.)
+    floor = opts["variance_floor"]
+    saved = None  # (params, optimizer state) before the last unverified step
+
+    def rollback():
+        with torch.no_grad():
+            for p, old in zip(params, saved[0]):
+                p.copy_(old)
+        raw_opt.load_state_dict(saved[1])
+
+    def accept():
+        nonlocal accepted
+        features.version.add_(1)
+        features.updates.add_(1)
+        accepted += 1
+
     try:
+        # The forward of step k also validates the update of step k-1, so
+        # every step costs one power evaluation (plus one final check).
         with torch.enable_grad():
             for _ in range(opts["steps_per_fit"]):
-                saved = [p.detach().clone() for p in params]
-                saved_opt = copy.deepcopy(raw_opt.state_dict())
                 optimizer.zero_grad(set_to_none=True)
-                power = feature_power(features, x, r, support, opts["variance_floor"])
+                power = feature_power(features, x, r, support, floor)
                 loss = -power + opts["regularization"] * features.penalty()
-                if not bool(torch.isfinite(loss)):
+                finite = bool(torch.isfinite(loss)) and all(
+                    bool(torch.isfinite(p).all()) for p in params)
+                if saved is not None:
+                    if not finite:
+                        rollback()
+                        saved = None
+                        break
+                    accept()
+                    saved = None
+                if not finite:
                     break
                 if before is None:
                     before = float(power.detach())
@@ -172,22 +196,21 @@ def fit_feature_tensors(features, x, r, support, optimizer, opts, backward=None)
                 norm = torch.nn.utils.clip_grad_norm_(params, opts["grad_clip_norm"])
                 if not bool(torch.isfinite(norm)):
                     break
+                saved = ([p.detach().clone() for p in params],
+                         copy.deepcopy(raw_opt.state_dict()))
                 optimizer.step()
-                with torch.no_grad():
-                    after = feature_power(features, x, r, support, opts["variance_floor"])
-                    valid = bool(torch.isfinite(after)) and all(bool(torch.isfinite(p).all()) for p in params)
-                    if not valid:
-                        for p, old in zip(params, saved):
-                            p.copy_(old)
-                        raw_opt.load_state_dict(saved_opt)
-                        break
-                    features.version.add_(1)
-                    features.updates.add_(1)
-                    accepted += 1
         if before is None:
             return {}
         with torch.no_grad():
-            after = feature_power(features, x, r, support, opts["variance_floor"])
+            after = feature_power(features, x, r, support, floor)
+            if saved is not None:
+                valid = bool(torch.isfinite(after)) and all(
+                    bool(torch.isfinite(p).all()) for p in params)
+                if valid:
+                    accept()
+                else:
+                    rollback()
+                    after = feature_power(features, x, r, support, floor)
         return {"power_before": before, "power_after": float(after),
                 "fit_steps": float(accepted), "version": float(features.version),
                 "bandwidth_factor_min": float(features.factors(True).min()),

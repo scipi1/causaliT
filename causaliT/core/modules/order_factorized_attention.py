@@ -13,7 +13,11 @@ Two selectors with distinct roles:
   Each architecture only provides ``pi_S = edge_prob()`` = P(edge open):
 
   - ``none``: 1 off the diagonal (edge = full DAG of the order);
-  - ``gated``: symmetric ``sigmoid(logits - l0_offset)`` (L0-penalized);
+  - ``gated``: ``sigmoid(logits - l0_offset)`` (L0-penalized), with logits
+    either free and symmetric (``struct_gate_param="free"``) or directed
+    budgeted cosines of a per-child unit query over the orthonormal node
+    frame (``struct_gate_param="geometric"``; the only parametrisation that
+    supports the transitive correction, ``transitive_cfg``);
   - ``directional_free``: ``D`` with ``D + D^T = 1`` (no L0).
 
 Edge = G_S x order (architecture-independent, ``struct_combine``)::
@@ -88,6 +92,7 @@ import torch.nn as nn
 from scipy.optimize import linear_sum_assignment
 
 from causaliT.core.modules.extra_layers import BKDMixin
+from causaliT.utils.query_geometry import correct_query, transitive_weights
 from causaliT.utils.query_norm import (
     DEFAULT_GATE_GAMMA,
     DEFAULT_GATE_TAU,
@@ -102,6 +107,12 @@ _STAGES = ("recon", "structure")
 _GATE_MODES = ("hard", "soft")
 _RECON_GATE_OPTS = ("gated", "none")
 _STRUCT_GATE_OPTS = ("gated", "directional_free", "none")
+# Parametrisation of the gated G_S (see the class docstring):
+#   free:      free symmetric logits (one per unordered pair)
+#   geometric: one unit query per child over the node frame (directed,
+#              budgeted; the only one supporting the transitive correction)
+_STRUCT_GATE_PARAMS = ("free", "geometric")
+_TRANSITIVE_KEYS = ("alpha", "delta", "tnorm", "margin", "symmetric")
 # G_S x order combination (any G_S architecture):
 #   soft: one Bernoulli per DIRECTED pair from pi_S * M (cycles allowed)
 #   hard: Bernoulli(pi_S) x hard permutation order (always a DAG)
@@ -180,6 +191,32 @@ class OrderFactorizedSelfAttention(BKDMixin, nn.Module):
             docstring).
         batch_key_dropout*: BKD settings (see ``BKDMixin``); applied in
             reconstruction forwards only, driven per phase by the trainer.
+        struct_gate_param: parametrisation of the gated G_S.
+            ``"free"`` (default): free symmetric logits (one per unordered
+            pair).  ``"geometric"``: one learnable query per child, unit-
+            normalised and scored against the FIXED orthonormal node frame
+            (the identity basis of R^N), ``logit_ij = M_i F c_ij`` with
+            ``c_ij = <u_i, e_j>``, ``M_i = exp(struct_gate_log_scale_i)``.
+            The unit norm is a per-child budget (``sum_j c_ij^2 = 1``), so
+            raising one parent's cosine lowers the others'.  Directed:
+            ``pi_S[j, i]`` (source -> target) is child i's gate on parent j.
+            The self-coordinate is masked (the budget spans the N-1
+            candidate parents).  Queries start at the CENTROID of the keys
+            (cosine 1/sqrt(N-1) on every candidate) and ``F =
+            (struct_att_selector_init_logit + l0_offset) * sqrt(N-1)``, so
+            every off-diagonal pair starts at the SAME posterior as the free
+            gate, whatever the learned order.
+        transitive_cfg: geometric only; ``None`` (default, off) or a dict
+            with keys ``alpha``, ``delta``, ``tnorm``, ``margin``,
+            ``symmetric`` (see ``causaliT.utils.query_geometry``).  Pass 1
+            probes the DETACHED noiseless posterior ``pi_S * M_hard``
+            (:meth:`structure_posterior`); every edge ``j -> i`` explained by
+            a mediator ``j -> k -> i`` has its frame component removed from
+            child i's query (``correct_query``), and the re-normalisation
+            hands the freed budget to the surviving parents.  Applied in
+            every forward, so reconstruction phases regress on the reduced
+            parent sets.  Any other G_S parametrisation raises
+            ``NotImplementedError`` ("Not supported").
     """
 
     def __init__(
@@ -213,6 +250,8 @@ class OrderFactorizedSelfAttention(BKDMixin, nn.Module):
         batch_key_dropout_eval_seed: int = 12345,
         bkd_order_guided: Optional[Dict] = None,
         order_sinkhorn_window: Optional[int] = None,
+        struct_gate_param: str = "free",
+        transitive_cfg: Optional[Dict] = None,
     ):
         super().__init__()
         N = int(num_nodes)
@@ -257,6 +296,20 @@ class OrderFactorizedSelfAttention(BKDMixin, nn.Module):
         if struct_combine not in _COMBINE:
             raise ValueError(
                 f"structure combine must be one of {_COMBINE}, got {struct_combine!r}.")
+        if struct_gate_param not in _STRUCT_GATE_PARAMS:
+            raise ValueError(
+                f"struct_gate_param must be one of {_STRUCT_GATE_PARAMS}, "
+                f"got {struct_gate_param!r}.")
+        if struct_gate_param == "geometric" and struct_gate_opt != "gated":
+            raise ValueError(
+                "struct_gate_param='geometric' requires structure gate_opt='gated' "
+                f"(got {struct_gate_opt!r}).")
+        if transitive_cfg is not None and struct_gate_param != "geometric":
+            raise NotImplementedError(
+                "Not supported: the transitive correction requires "
+                "struct_gate_param='geometric' (a budgeted query over the "
+                f"orthonormal node frame), got struct_gate_param={struct_gate_param!r} "
+                f"with structure gate_opt={struct_gate_opt!r}.")
         # Both 'none' is the order-only ablation (graph = full DAG of the order).
         recon_on = recon_gate_opt != "none"
         struct_on = struct_gate_opt != "none"
@@ -340,10 +393,50 @@ class OrderFactorizedSelfAttention(BKDMixin, nn.Module):
         # strict upper triangle is read); directional_free = one logit per
         # unordered pair.  The name ``struct_gate_logits`` is matched by
         # gradient_routing.STRUCTURAL_PATTERNS.
+        # The geometric parametrisation owns NO struct_gate_logits: its
+        # parameters are the query and the norm budget below.
+        self.struct_gate_param = str(struct_gate_param)
+        self.geometric = self.struct_gate_param == "geometric"
+        # Directed G_S (one Bernoulli per directed pair): directional_free and
+        # geometric; the free gated selector is symmetric (upper triangle).
+        self.directed_gate = self.directional_free or self.geometric
         self.struct_gate_logits = (
             nn.Parameter(torch.zeros(N * (N - 1) // 2) if self.directional_free else
                          torch.full((N, N), float(struct_att_selector_init_logit)))
-            if self.struct_selector_on else None)
+            if self.struct_selector_on and not self.geometric else None)
+
+        # Geometric G_S: child i owns a query u_i in R^N scored against the
+        # fixed identity frame e_j (any orthonormal frame is isometric to it,
+        # so cosines and the budget are exactly those of the orthogonal_fixed
+        # key frame).  The self-coordinate is masked before normalising (a
+        # node is never its own parent), so the budget spans the N-1
+        # candidates.  Centroid init: every off-diagonal cosine is
+        # 1/sqrt(N-1) and the logit F/sqrt(N-1) is the same for every pair,
+        # independent of the order.
+        # ``struct_gate_query`` / ``struct_gate_log_scale`` are structural
+        # (gradient_routing STRUCTURAL_PATTERNS / gradient_flow struct_gate).
+        if self.geometric:
+            # Calibration: at the centroid M F / sqrt(N) - l0_offset must equal
+            # the configured init logit, i.e. the SAME start as the free gate.
+            x0 = float(struct_att_selector_init_logit) + self._l0_offset
+            if x0 <= 0.0:
+                raise ValueError(
+                    "struct_gate_param='geometric' needs a positive centroid score "
+                    "(struct_att_selector_init_logit + l0_offset > 0): a cosine can "
+                    f"only carry a positive logit, got {x0:.4g}.")
+            self.struct_gate_fanin = x0 * math.sqrt(N - 1)
+            self.struct_gate_query = nn.Parameter(torch.full((N, N), 1.0 / math.sqrt(N)))
+            self.struct_gate_log_scale = nn.Parameter(torch.zeros(N))
+        else:
+            self.struct_gate_fanin = None
+            self.struct_gate_query = None
+            self.struct_gate_log_scale = None
+
+        # Transitive correction (geometric only, validated above).
+        self.transitive_cfg = self._parse_transitive(transitive_cfg)
+        # Per-forward diagnostics: weights (child <- parent) of the last
+        # correction pass and the corrected query (both detached).
+        self.last_transitive_W: Optional[torch.Tensor] = None
 
         # Fixed decreasing, zero-centred position levels and position mask.
         k = torch.arange(1, N + 1, dtype=torch.float32)
@@ -411,6 +504,29 @@ class OrderFactorizedSelfAttention(BKDMixin, nn.Module):
             raise ValueError("bkd_order_guided start_epoch / anneal_epochs must be >= 0.")
         return out
 
+    @staticmethod
+    def _parse_transitive(cfg: Optional[Dict]) -> Optional[Dict]:
+        """Validated transitive-correction settings, or None when disabled."""
+        if cfg is None:
+            return None
+        cfg = dict(cfg)
+        unknown = set(cfg) - set(_TRANSITIVE_KEYS)
+        if unknown:
+            raise ValueError(f"transitive_cfg: unknown keys {sorted(unknown)}.")
+        out = {"alpha": float(cfg.get("alpha", 0.5)),
+               "delta": float(cfg.get("delta", 0.5)),
+               "tnorm": str(cfg.get("tnorm", "min")),
+               "margin": bool(cfg.get("margin", True)),
+               "symmetric": bool(cfg.get("symmetric", True))}
+        if not 0.0 <= out["alpha"] <= 1.0:
+            raise ValueError(f"transitive alpha must be in [0, 1], got {out['alpha']}.")
+        if not -1.0 < out["delta"] < 1.0:
+            raise ValueError(
+                f"transitive delta is a target COSINE, must be in (-1, 1), got {out['delta']}.")
+        if out["tnorm"] not in ("min", "prod"):
+            raise ValueError(f"transitive tnorm must be 'min' or 'prod', got {out['tnorm']!r}.")
+        return out
+
     def set_order_window(self, window: Optional[int]) -> None:
         """Half-width w of the banded Sinkhorn (None = full, dense)."""
         if window is not None and int(window) < 1:
@@ -442,6 +558,8 @@ class OrderFactorizedSelfAttention(BKDMixin, nn.Module):
             return off
         if self.directional_free:
             return self.effective_directional_gate()
+        if self.geometric:
+            return self._gate_prob(self._struct_logits())
         return torch.sigmoid(
             (self._struct_logits() - self._l0_offset - self.struct_gate_offset)
             / self.struct_gate_tau) * off
@@ -465,7 +583,7 @@ class OrderFactorizedSelfAttention(BKDMixin, nn.Module):
         if self.combine == "soft":
             draw = (u < prob.detach()).to(prob.dtype)
         else:
-            if self.directional_free:
+            if self.directed_gate:
                 B = (u < pi_S.detach()).to(prob.dtype)
             else:
                 B = self._mirror_upper((u < pi_S.detach()).to(prob.dtype))
@@ -700,8 +818,72 @@ class OrderFactorizedSelfAttention(BKDMixin, nn.Module):
         """Hard-Concrete inclusion probability ``P(z > 0)``."""
         return torch.sigmoid(S_sym - self._l0_offset - self.edge_offset)
 
+    # ------------------------------------------------------------------
+    # Geometric G_S (struct_gate_param="geometric")
+    # ------------------------------------------------------------------
+    def _geometric_unit_query(self) -> torch.Tensor:
+        """``(N, N)`` unit queries, row i = child i, with the self-coordinate
+        removed (a node is never its own parent, so its own key carries no
+        budget)."""
+        off = 1.0 - torch.eye(self.num_nodes, device=self.struct_gate_query.device,
+                              dtype=self.struct_gate_query.dtype)
+        return nn.functional.normalize(self.struct_gate_query * off, p=2.0, dim=-1, eps=1e-8)
+
+    def _geometric_logits(self, u: torch.Tensor) -> torch.Tensor:
+        """Source -> target logits ``l[j, i] = M_i F <u_i, e_j>`` of unit
+        queries ``u`` (row = child).  The identity frame makes the cosine
+        the query coordinate itself."""
+        m = torch.exp(self.struct_gate_log_scale).view(-1, 1)      # (child, 1)
+        return (m * self.struct_gate_fanin * u).transpose(0, 1)
+
+    def _gate_prob(self, logits: torch.Tensor) -> torch.Tensor:
+        """``sigmoid((l - l0_offset - offset) / tau_S)`` with zero diagonal."""
+        off = 1.0 - torch.eye(self.num_nodes, device=logits.device, dtype=logits.dtype)
+        return torch.sigmoid(
+            (logits - self._l0_offset - self.struct_gate_offset)
+            / self.struct_gate_tau) * off
+
+    @torch.no_grad()
+    def structure_posterior(self) -> torch.Tensor:
+        """DETERMINISTIC structural posterior, ``(N, N)`` child <- parent,
+        detached: ``pi_S * M_hard`` of the UNCORRECTED gate and the noiseless
+        hard order.  Pass 1 of the transitive correction (no Gumbel noise, no
+        dropout, identical in train and eval, consumes no RNG)."""
+        if not self.geometric:
+            raise NotImplementedError(
+                "Not supported: structure_posterior() requires "
+                f"struct_gate_param='geometric', got {self.struct_gate_param!r}.")
+        pi = self._gate_prob(self._geometric_logits(self._geometric_unit_query()))
+        return (pi * self.deterministic_order_mask().to(pi)).transpose(0, 1)
+
+    def _corrected_unit_query(self) -> torch.Tensor:
+        """Unit queries after the transitive correction (identity when off).
+
+        ``W`` (child <- parent) comes from the detached posterior; the
+        correction pushes each mediated coordinate to ``-delta`` and the
+        re-normalisation hands the freed budget to the surviving keys.  The
+        result stays differentiable in the query (W is a constant)."""
+        u = self._geometric_unit_query()
+        cfg = self.transitive_cfg
+        if cfg is None:
+            self.last_transitive_W = None
+            return u
+        W = transitive_weights(
+            self.structure_posterior(), alpha=cfg["alpha"], tnorm=cfg["tnorm"],
+            margin=cfg["margin"], symmetric=cfg["symmetric"])
+        self.last_transitive_W = W.detach()
+        if not bool((W > 0).any()):
+            return u                                   # silent: exact identity
+        frame = torch.eye(self.num_nodes, device=u.device, dtype=u.dtype)
+        off = 1.0 - frame
+        u_c = correct_query(u, frame, W.to(u) * off, delta=cfg["delta"], khat=frame)
+        return nn.functional.normalize(u_c * off, p=2.0, dim=-1, eps=1e-8)
+
     def _struct_logits(self) -> torch.Tensor:
-        """Architecture-specific logits: symmetric existence or skew direction."""
+        """Architecture-specific logits: symmetric existence, skew direction
+        or (geometric) directed budgeted cosines."""
+        if self.geometric:
+            return self._geometric_logits(self._corrected_unit_query())
         if self.directional_free:
             logits = self.struct_gate_logits.new_zeros(self.num_nodes, self.num_nodes)
             i, j = torch.triu_indices(self.num_nodes, self.num_nodes, 1,
@@ -908,7 +1090,9 @@ class OrderFactorizedSelfAttention(BKDMixin, nn.Module):
         pi_l0 = self._cut(M, pi_l0, "l0")[1]
         if hm is not None:
             A, posterior, excl, pi_l0 = A * hm, posterior * hm, excl * hm, pi_l0 * hm
-        l0_penalty = torch.triu(pi_l0, diagonal=1).sum()
+        # Expected open gates: one per unordered pair (symmetric gated) or
+        # one per directed pair (geometric: each child owns its row).
+        l0_penalty = pi_l0.sum() if self.geometric else torch.triu(pi_l0, diagonal=1).sum()
 
         self.score_tensor_for_sparsity = excl.detach()      # hard graph
         # Order-loss view: the weight path reads _last_M (cut per
@@ -987,7 +1171,7 @@ class OrderFactorizedSelfAttention(BKDMixin, nn.Module):
                 theta - self.noise_scale * torch.log(-torch.log(u))))
             ub = torch.rand(N, N, generator=gen).to(theta)
             B = (ub < pi).to(pi.dtype)
-            if not self.directional_free:
+            if not self.directed_gate:
                 B = self._mirror_upper(B)
             graphs.append(B * M_h)
             orders.append(M_h)
@@ -1047,6 +1231,8 @@ class OrderFactorizedSelfAttention(BKDMixin, nn.Module):
             f"{' (learnable)' if self.tau_learnable else ''}, "
             f"stage={self.stage}, order_sampling={self.order_sampling}, "
             f"recon_gate_opt={self.recon_gate_opt}, struct_gate_opt={self.struct_gate_opt}, "
+            f"struct_gate_param={self.struct_gate_param}, "
+            f"transitive={'on' if self.transitive_cfg is not None else 'off'}, "
             f"combine={self.combine}, "
             f"detach_plan={sorted(self.detach_plan)}, "
             f"gate_mode={self.gate_mode}, "

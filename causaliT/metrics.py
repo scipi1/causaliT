@@ -420,6 +420,67 @@ def dag_confidence(fold_dags: List[np.ndarray]) -> float:
 
 
 
+def gate_selectivity_metrics(
+    gate: np.ndarray,
+    true: np.ndarray,
+    weights: Optional[np.ndarray] = None,
+    threshold: float = 0.5,
+) -> Dict[str, float]:
+    """
+    Selectivity of a structural gate against the true DAG (square, A[i, j] = j -> i).
+
+    ``gate`` is P(gate open) BEFORE the order mask, so the numbers isolate
+    the selector from the order.  Keys:
+
+    * ``gate_auroc``: ranking of true parents vs every other off-diagonal cell;
+    * ``gate_open_parent`` / ``gate_open_ancestor`` / ``gate_open_other``:
+      fraction of open gates (``> threshold``) per class (ancestor = transitive
+      ancestor that is not a parent; other = the rest);
+    * ``gate_p_spread``: std over children of the row-mean gate (equal start
+      across nodes when ~0);
+    * with ``weights`` (transitive correction W, same layout):
+      ``tc_w_parent`` / ``tc_w_ancestor`` / ``tc_w_other`` (mean W per class),
+      ``tc_selectivity`` = ``tc_w_ancestor / tc_w_parent`` (NaN when parents get
+      no weight) and ``tc_parents_cut`` = number of true parents with W > 0.
+    """
+    g = np.asarray(gate, dtype=float)
+    t = np.asarray(true) > 0.5
+    if g.shape != t.shape or g.ndim != 2 or g.shape[0] != g.shape[1]:
+        return {}
+    n = g.shape[0]
+    off = ~np.eye(n, dtype=bool)
+    anc = _closure(t) & ~t & off
+    par = t & off
+    oth = off & ~t & ~anc
+    nan = float("nan")
+
+    def _frac(mask):
+        return float((g[mask] > threshold).mean()) if mask.any() else nan
+
+    rows = np.where(off, g, np.nan)
+    out = {
+        "gate_auroc": auroc(g[off], par[off]),
+        "gate_open_parent": _frac(par),
+        "gate_open_ancestor": _frac(anc),
+        "gate_open_other": _frac(oth),
+        "gate_p_spread": float(np.nanstd(np.nanmean(rows, axis=1))),
+    }
+    if weights is not None:
+        w = np.asarray(weights, dtype=float)
+        if w.shape == g.shape:
+            def _mean(mask):
+                return float(w[mask].mean()) if mask.any() else nan
+            wp, wa, wo = _mean(par), _mean(anc), _mean(oth)
+            out.update({
+                "tc_w_parent": wp,
+                "tc_w_ancestor": wa,
+                "tc_w_other": wo,
+                "tc_selectivity": wa / wp if wp > 0 else nan,
+                "tc_parents_cut": float((w[par] > 0).sum()),
+            })
+    return out
+
+
 def _closure(g: np.ndarray) -> np.ndarray:
     """Transitive closure of a boolean square relation (fixpoint)."""
     tc = g.copy()

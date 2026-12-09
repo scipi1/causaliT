@@ -123,10 +123,10 @@ def load_dag_masks(
             print(f"  Warning: Mask file not found: {path}")
     
     if masks:
-        print(f"✓ Loaded {len(masks)} DAG masks from {data_dir}")
+        print(f"[OK] Loaded {len(masks)} DAG masks from {data_dir}")
         return masks
     else:
-        print(f"✗ No DAG mask files found in {data_dir}")
+        print(f"[FAIL] No DAG mask files found in {data_dir}")
         return None
 
 

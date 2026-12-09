@@ -49,6 +49,8 @@ RULES = (
     ("*_notears", "standard"),
     ("dag/shd_*", "standard"),
     ("dag/auroc_*", "standard"),
+    ("dag/gs_gate_auroc", "standard"),
+    ("dag/gs_tc_selectivity", "standard"),
     ("dag/order_kendall_full", "standard"),
     ("dag/order_pair_acc_full", "standard"),
     ("dag/source_auroc", "standard"),

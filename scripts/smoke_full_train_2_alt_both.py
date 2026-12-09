@@ -70,12 +70,18 @@ class CheckAltBoth(pl.Callback):
 
         self.hook = order_attention.register_forward_hook(check_forward)
 
+    @staticmethod
+    def _gate_tensor(oa):
+        """G_S parameter to track: free logits, or the geometric query."""
+        g = getattr(oa, "struct_gate_logits", None)
+        return g if g is not None else oa.struct_gate_query
+
     def on_train_epoch_start(self, trainer, model):
         ctrl = next(c for c in trainer.callbacks if hasattr(c, "current_phase"))
         oa = model.model.order_attention()
         self.phase = ctrl.current_phase
         self.scores_before = oa.order_scores.detach().clone()
-        self.logits_before = oa.struct_gate_logits.detach().clone()
+        self.logits_before = self._gate_tensor(oa).detach().clone()
         if self.phase == "structure":
             flow = model.gradient_flow
             ok = (not flow.cut("order_scores", "order_loss.weight")
@@ -87,14 +93,14 @@ class CheckAltBoth(pl.Callback):
                 raise AssertionError(
                     f"Unexpected structure gradient flow: {flow.describe()}")
             self.flow = flow.describe()
-            if not oa.struct_gate_logits.requires_grad:
+            if not self._gate_tensor(oa).requires_grad:
                 raise AssertionError(
-                    "struct_gate_logits not trainable in the structure phase")
+                    "G_S not trainable in the structure phase")
 
     def on_train_epoch_end(self, trainer, model):
         oa = model.model.order_attention()
         scores = oa.order_scores.detach()
-        logits = oa.struct_gate_logits.detach()
+        logits = self._gate_tensor(oa).detach()
         if not torch.isfinite(scores).all() or not torch.isfinite(logits).all():
             raise AssertionError("Non-finite order scores or G_S logits.")
         self.rows.append(dict(

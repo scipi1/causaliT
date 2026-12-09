@@ -320,7 +320,7 @@ def train_single_fold(
         if unexpected:
             logger_info.warning(f"Warm-start unexpected keys: {unexpected[:5]}{'...' if len(unexpected) > 5 else ''}")
         if not cluster:
-            print(f"  ✓ Warm-started model weights from: {warm_start_ckpt}")
+            print(f"  [OK] Warm-started model weights from: {warm_start_ckpt}")
 
     # ---- Training ---------------------------------------------------------------
     start_time = time.time()

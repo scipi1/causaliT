@@ -1072,7 +1072,7 @@ def eval_ate_mc(
     # Print summary
     # =========================================================================
     print(f"\n  === ATE Results (Monte Carlo) ===")
-    print(f"  Mean Absolute Error: {abs_errors.mean():.4f} ± {abs_errors.std():.4f}" if len(abs_errors) > 0 else "  No ATE computed")
+    print(f"  Mean Absolute Error: {abs_errors.mean():.4f} +/- {abs_errors.std():.4f}" if len(abs_errors) > 0 else "  No ATE computed")
     if len(rel_errors) > 0:
         print(f"  Mean Relative Error: {rel_errors.mean():.2%}")
     print(f"  Saved: {ate_csv_file}")

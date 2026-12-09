@@ -124,6 +124,10 @@ STRUCTURAL_PATTERNS = [
     # OrderFactorizedSelfAttention structural selector G_S (free symmetric
     # logits, trained by the structural loss only).
     "struct_gate_logits",
+    # Geometric G_S (struct_gate_param="geometric"): per-child unit query
+    # over the node frame and its per-child norm budget (structural only).
+    "struct_gate_query",
+    "struct_gate_log_scale",
     # Attention internal parameters (gain, temperature, Gumbel tau, etc.)
 
     "inner_attention.log_gain",

@@ -692,6 +692,10 @@ class AttentionSelectorLayer(nn.Module):
         bkd_order_guided: Optional[dict] = None,
         # Banded (top-k) Sinkhorn half-width of the order (None = dense).
         order_sinkhorn_window: Optional[int] = None,
+        # Parametrisation of the gated G_S: "free" (symmetric logits) or
+        # "geometric" (per-child unit query over the orthonormal node frame;
+        # required by transitive_correction with this block).
+        struct_gate_param: str = "free",
     ):
 
 
@@ -719,7 +723,19 @@ class AttentionSelectorLayer(nn.Module):
             bkd_order_guided=(None if bkd_order_guided is None
                               else dict(bkd_order_guided)),
             order_sinkhorn_window=order_sinkhorn_window,
+            struct_gate_param=struct_gate_param,
         )
+        if (bool(transitive_correction)
+                and self_attention_type == "OrderFactorizedSelfAttention"):
+            # Internal two-pass correction of the geometric G_S (see the
+            # ``_transitive_in_order_block`` note below).
+            self._order_kwargs["transitive_cfg"] = {
+                "alpha": float(transitive_alpha),
+                "delta": float(transitive_delta),
+                "tnorm": str(transitive_tnorm),
+                "margin": bool(transitive_margin),
+                "symmetric": bool(transitive_symmetric),
+            }
 
 
         self.model_name = model
@@ -751,6 +767,14 @@ class AttentionSelectorLayer(nn.Module):
             }
             if self.transitive_correction
             else None
+        )
+        # OrderFactorizedSelfAttention owns its G_S query and node frame, so
+        # it runs both passes internally: the cfg is handed over ONCE at
+        # construction (order_kwargs) and the per-forward cfg is not passed.
+        # Any G_S other than the geometric one raises "Not supported" there.
+        self._transitive_in_order_block = (
+            self.transitive_correction
+            and self_attention_type == "OrderFactorizedSelfAttention"
         )
         if (
             self.transitive_correction
@@ -2532,7 +2556,8 @@ class AttentionSelectorLayer(nn.Module):
                 oracle=oracle,
                 value_structure=vsi_SX,
                 value_structure_query=vsq_all,
-                transitive_cfg=self._transitive_cfg,
+                transitive_cfg=(None if self._transitive_in_order_block
+                                else self._transitive_cfg),
                 gain_query=gain_query,
                 gain_key=gain_key_all,
             )
