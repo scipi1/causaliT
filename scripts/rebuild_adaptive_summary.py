@@ -12,10 +12,10 @@ evaluation notebook expects is gone.
 This script reconstructs a summary with the SAME schema the notebook consumes,
 using ONLY the surviving CSV + checkpoint filenames (no model loading):
 
-* ``transitions``    — one record per discovered ``phase_*_end.ckpt``. The phase
-  index and ``from_phase`` come from the checkpoint filename; ``global_epoch``,
-  ``monitor_value`` and ``phase_best`` come from the matching contiguous
-  ``adaptive_phase`` segment in ``metrics.csv``. ``reason`` is a best-effort
+* ``transitions``    — one record per completed ``adaptive_phase`` segment in
+  ``metrics.csv`` (``global_epoch``, ``monitor_value``, ``phase_best``). A
+  ``phase_<idx>_<phase>_end.ckpt`` is attached when one exists (the trainer
+  writes them only at stage ends), else ``checkpoint`` is null. ``reason`` is a best-effort
   label matching the trainer's naming; ``dag_diagnostics`` score margins are set
   to ``null`` (not recoverable without loading the checkpoints — the notebook
   tolerates this: the score-margin plot renders empty and the DAG heatmaps in
@@ -50,7 +50,7 @@ except Exception:  # pragma: no cover
 # Mirrors ``causaliT.training.adaptive_trainer._PHASE_CODE`` (the numeric
 # encoding logged as the ``adaptive_phase`` CSV metric).
 PHASE_NAME = {0.0: "reconstruct", 1.0: "structure", 2.0: "final_reconstruct",
-              3.0: "warmup"}
+              3.0: "warmup", 4.0: "joint"}
 
 
 def _find_metrics_csv(experiment_dir: str) -> str:
@@ -144,42 +144,43 @@ def rebuild_summary(experiment_dir: str) -> dict:
     if total_budget is None and len(g):
         total_budget = int(g["epoch"].max()) + 1
 
-    # --- discover ordered phase-end checkpoints ---
-    ckpts = sorted(glob.glob(join(experiment_dir, "stage_checkpoints", "phase_*_end.ckpt")))
-    parsed = [(_parse_phase_ckpt(p)[0], _parse_phase_ckpt(p)[1], p) for p in ckpts]
-    parsed = [t for t in parsed if t[0] is not None]
-    parsed.sort(key=lambda t: t[0])
+    # --- phase-end checkpoints (optional) ---
+    # The trainer writes one only at the end of a schedule stage (none at
+    # reconstruct <-> structure switches; none at all with
+    # activate_save_stage_checkpoint=false), so transitions come from the
+    # CSV phase segments and a checkpoint is attached only where one exists.
+    ckpt_by_idx = {}
+    for p in glob.glob(join(experiment_dir, "stage_checkpoints", "phase_*_end.ckpt")):
+        idx, name = _parse_phase_ckpt(p)
+        if idx is not None:
+            ckpt_by_idx[idx] = (name, p)
 
     transitions = []
     n_cycles = 0
-    for k, (idx, from_phase, ckpt) in enumerate(parsed):
-        # Segment k corresponds to checkpoint k (phases alternate in lockstep).
-        seg = segments[k] if k < len(segments) else None
-        if seg is not None:
-            _, e0, e1 = seg
-            global_epoch = int(e1)
-            monitor_value = _val_at_epoch(g, e1, "val_x_mae")
-            phase_best = _best_over_segment(g, e0, e1, "val_x_mae")
+    # The last segment is the phase still running when the run stopped: it
+    # gets a transition only when a checkpoint closes it.
+    for k, (code, e0, e1) in enumerate(segments):
+        from_phase = PHASE_NAME.get(code, "unknown")
+        ckpt_entry = ckpt_by_idx.get(k)
+        ckpt = ckpt_entry[1] if ckpt_entry and ckpt_entry[0] == from_phase else None
+        if k + 1 >= len(segments) and ckpt is None:
+            break
+        global_epoch = int(e1)
+        monitor_value = _val_at_epoch(g, e1, "val_x_mae")
+        phase_best = _best_over_segment(g, e0, e1, "val_x_mae")
+        if k + 1 < len(segments):
+            to_phase = PHASE_NAME.get(segments[k + 1][0], "unknown")
         else:
-            global_epoch, monitor_value, phase_best = None, None, None
-
-        # to_phase = the next checkpoint's from_phase.  For the LAST (still
-        # running / interrupted) phase there is no such checkpoint: read the
-        # phase actually logged in the next CSV segment - a plain alternation
-        # guess is wrong whenever a warmup phase is in play (warmup ->
-        # structure, not warmup -> reconstruct).
-        if k + 1 < len(parsed):
-            to_phase = parsed[k + 1][1]
-        elif k + 1 < len(segments):
-            to_phase = PHASE_NAME.get(segments[k + 1][0], "structure")
-        else:
-            to_phase = "structure" if from_phase != "structure" else "reconstruct"
+            to_phase = "stop"
+        seg = (code, e0, e1)
+        idx = k
 
         if from_phase == "reconstruct":
             reason = "recon_plateau"
         else:
             reason = "struct_hsic_plateau"
-            n_cycles += 1
+            if from_phase == "structure":
+                n_cycles += 1
 
         transitions.append({
             "phase_index": idx,
@@ -191,7 +192,7 @@ def rebuild_summary(experiment_dir: str) -> dict:
             "monitor": monitor,
             "monitor_value": monitor_value,
             "phase_best": phase_best,
-            "checkpoint": ckpt.replace("\\", "/"),
+            "checkpoint": (ckpt.replace("\\", "/") if ckpt is not None else None),
             "dag_diagnostics": {
                 "phase": from_phase,
                 "phase_index": idx,

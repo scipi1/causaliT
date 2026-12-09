@@ -133,16 +133,39 @@ def get_early_stopping_callback(config: dict):
     return None
 
 
-def get_checkpoint_callback(experiment_dir: str, save_ckpt_every_n_epochs: int):
+def _parse_ckpt_every(value):
+    """Resolve ``training.save_ckpt_every_n_epochs``.
+
+    Returns a positive int, or None for ``"none"`` (case-insensitive string):
+    no periodic checkpoints.  Anything else raises ValueError.
+    """
+    if isinstance(value, str) and value.strip().lower() == "none":
+        return None
+    if isinstance(value, bool) or not isinstance(value, (int, np.integer)) or int(value) < 1:
+        raise ValueError(
+            "training.save_ckpt_every_n_epochs must be an int >= 1 or 'none', "
+            f"got {value!r}.")
+    return int(value)
+
+
+def get_checkpoint_callback(experiment_dir: str, save_ckpt_every_n_epochs):
+    """Fold checkpoint callbacks: initial dump + periodic / last checkpoints.
+
+    ``save_ckpt_every_n_epochs='none'`` disables the periodic checkpoints;
+    ``last.ckpt`` (overwritten every epoch) and ``epoch0-initial.ckpt`` are
+    still written, since evaluation and resume read them.
+    """
     checkpoint_dir = join(experiment_dir, 'checkpoints')
     os.makedirs(checkpoint_dir, exist_ok=True)
 
+    every = _parse_ckpt_every(save_ckpt_every_n_epochs)
     periodic_ckpt = ModelCheckpoint(
         dirpath     = checkpoint_dir,
         filename    = "{epoch}-{train_loss:.2f}",
-        every_n_epochs = save_ckpt_every_n_epochs,
-        save_top_k = -1,
-        monitor    = "val_loss",
+        every_n_epochs = 1 if every is None else every,
+        # save_top_k=0: no periodic files, only last.ckpt (Lightning >= 2).
+        save_top_k = 0 if every is None else -1,
+        monitor    = None if every is None else "val_loss",
         mode       = "min",
         save_last  = True,
     )

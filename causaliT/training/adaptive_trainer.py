@@ -46,7 +46,14 @@ is bounded by a **single resource budget** - the global epoch budget
 reconstruct/structure cycles as fit within it.  ``max_cycles`` is an *optional*
 safety guard (default: unbounded), not a budget: it only exists to cap
 degenerate fast cycling (phases that exit almost immediately, each incurring a
-checkpoint + DAG-diagnostics write).
+DAG-diagnostics capture).
+
+Checkpoints: stage checkpoints (``<save_dir>/stage_checkpoints/``) are
+written only at the END of a schedule stage (warmup, joint, alternate,
+final_reconstruct), never at the reconstruct <-> structure switches inside
+``alternate``; ``activate_save_stage_checkpoint: false`` disables them.
+``training.save_ckpt_every_n_epochs: none`` disables the periodic fold
+checkpoints (``k_0/checkpoints/``; last / initial / best are kept).
 
 An optional **final reconstruction-only phase** (``final_reconstruct``) can be
 appended AFTER the alternating schedule: the structural parameters stay frozen
@@ -146,6 +153,8 @@ Example ``config['adaptive_training']`` block::
       reset_optimizer_state_on_switch: false
       monitor: val_x_mae               # metric driving both triggers
       eval_dag: true                   # capture DAG diagnostics at each switch
+      activate_save_stage_checkpoint: true  # stage-end checkpoints in
+                                       # stage_checkpoints/ (false = none)
       data_split_ratio: null           # cross-fit: fraction of train samples for
                                        # the reconstruct phase (null = off)
       swap_splits: false               # exchange the recon/structure subsets after
@@ -271,6 +280,17 @@ _PHASE_CODE = {"reconstruct": 0, "structure": 1, "final_reconstruct": 2,
 # Declarative schedule: stages in canonical order.  ``alternate`` is the
 # reconstruct <-> structure loop; every other stage is a single phase.
 _SCHEDULE_STAGES = ("warmup", "joint", "alternate", "final_reconstruct")
+
+
+def _stage_of(phase: str) -> str:
+    """Map a phase to its schedule stage.
+
+    ``reconstruct`` / ``structure`` belong to ``alternate``; every other phase
+    is its own stage.  ``stop`` (run end) is not a stage.
+    """
+    if phase in ("reconstruct", "structure"):
+        return "alternate"
+    return phase
 
 
 def _improved(current: float, best: float, min_delta: float) -> bool:
@@ -462,6 +482,11 @@ class PhaseController(Callback):
             ad.get("reset_optimizer_state_on_switch", False)
         )
         self.eval_dag: bool = bool(ad.get("eval_dag", True))
+        # Master switch for stage checkpoints (<save_dir>/stage_checkpoints/):
+        # true = one checkpoint at the end of every schedule stage,
+        # false = none.  Intra-alternate switches never write one.
+        self.save_stage_ckpt: bool = bool(
+            ad.get("activate_save_stage_checkpoint", True))
 
         # Cross-fit split swapping: exchange the reconstruct/structure training
         # subsets at every completed recon+structure cycle (i.e. at each
@@ -2494,13 +2519,24 @@ class PhaseController(Callback):
     def _record_transition(self, trainer, pl_module, reason: str,
                            from_phase: str, to_phase: str, monitor_val: float) -> None:
         diag = self._capture_dag(trainer, pl_module, label=f"end_{from_phase}")
-        ckpt_path = self.out_dir / (
-            f"phase_{self._phase_index:02d}_{from_phase}_end.ckpt"
-        )
-        try:
-            trainer.save_checkpoint(str(ckpt_path))
-        except Exception as exc:
-            logger.warning(f"PhaseController: failed to save checkpoint: {exc}")
+
+        # Stage checkpoints are written only at the END of a schedule stage
+        # (warmup, joint, alternate, final_reconstruct).  A reconstruct <->
+        # structure switch stays inside the alternate stage, so it writes no
+        # file.  activate_save_stage_checkpoint=false disables them all.
+        # Every transition still records its metadata row (checkpoint=None
+        # when no file was written).
+        stage_end = not (_stage_of(from_phase) == "alternate"
+                         and _stage_of(to_phase) == "alternate")
+        ckpt_path = None
+        if self.save_stage_ckpt and stage_end:
+            ckpt_path = self.out_dir / (
+                f"phase_{self._phase_index:02d}_{from_phase}_end.ckpt"
+            )
+            try:
+                trainer.save_checkpoint(str(ckpt_path))
+            except Exception as exc:
+                logger.warning(f"PhaseController: failed to save checkpoint: {exc}")
 
         record = {
             "phase_index": self._phase_index,
@@ -2513,7 +2549,7 @@ class PhaseController(Callback):
             "monitor_value": float(monitor_val),
             "phase_best": (None if self._phase_best == float("inf")
                            else float(self._phase_best)),
-            "checkpoint": str(ckpt_path),
+            "checkpoint": str(ckpt_path) if ckpt_path is not None else None,
             # Cross-fit subset the ENDING phase actually trained on (equals the
             # phase name unless swap_splits exchanged the subsets this cycle;
             # None when cross-fitting is disabled).
